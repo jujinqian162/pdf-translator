@@ -1,4 +1,3 @@
-import { requestUrl } from 'obsidian';
 import { RuntimeConfig } from './runtime-config';
 import {
 	BlockKind,
@@ -14,6 +13,11 @@ export interface PageTranslationContext {
 	title: string;
 	abstract: string;
 	previousPageText: string;
+}
+
+export interface TranslationStreamOptions {
+	signal?: AbortSignal;
+	onBlock?: (block: TranslationBlock, index: number) => Promise<void> | void;
 }
 
 const BLOCK_KINDS = new Set<BlockKind>([
@@ -33,17 +37,16 @@ You may merge adjacent source blocks and segments when the image shows that they
 
 Preserve variable names and mathematical meaning exactly. Use valid LaTeX inside $...$ for inline math and $$...$$ for display math. For a display equation, return the complete equation as one $$...$$ expression, including its equation number with \\tag{...} when visible. Preserve headings, paragraph boundaries, list items, citations, URLs, and proper nouns. Repair PDF line-wrap hyphenation.
 
-The response itself is JSON. Every LaTeX backslash MUST therefore be escaped as two backslashes in the raw JSON. For example, beta must appear in raw JSON as "$\\\\beta$", not "$\\beta$". Never use JSON control escapes such as \\b, \\f, \\t, or \\r as LaTeX backslashes.
+The response uses JSON Lines so the interface can render each block immediately. Emit one complete JSON object for each visual block, in source order, followed by a newline. Do not wrap the objects in an array or outer object. Do not use Markdown fences or commentary. Each line must have this exact shape: {"sourceBlockIds":["p001-b001"],"kind":"paragraph","segments":[{"sourceSegmentIds":["p001-b001-s001"],"translation":"..."}]}.
 
-Translation strings may contain plain text and LaTeX delimiters only; do not use Markdown headings, bullets, code fences, HTML, ANSI escapes, or commentary.
-
-Return JSON only in this exact shape: {"blocks":[{"sourceBlockIds":["p001-b001"],"kind":"paragraph","segments":[{"sourceSegmentIds":["p001-b001-s001"],"translation":"..."}]}]}.`;
+Every LaTeX backslash MUST be escaped as two backslashes in the raw JSON. For example, beta must appear in raw JSON as "$\\\\beta$", not "$\\beta$". Never use JSON control escapes such as \\b, \\f, \\t, or \\r as LaTeX backslashes. Translation strings may contain plain text and LaTeX delimiters only; do not use Markdown headings, bullets, code fences, HTML, ANSI escapes, or commentary.`;
 
 export async function translatePage(
 	config: RuntimeConfig,
 	page: ParsedPage,
 	context: PageTranslationContext,
 	pageImageDataUrl: string,
+	options: TranslationStreamOptions = {},
 ): Promise<TranslationDocument> {
 	if (page.blocks.length === 0) {
 		throw new Error(`No extractable text was found on page ${page.pageNumber}.`);
@@ -52,54 +55,53 @@ export async function translatePage(
 	const endpoint = config.baseUrl.endsWith('/chat/completions')
 		? config.baseUrl
 		: `${config.baseUrl}/chat/completions`;
-	const response = await requestUrl({
-		url: endpoint,
+	const requestBody = {
+		model: config.modelId,
+		stream: true,
+		max_tokens: 16_384,
+		messages: [
+			{ role: 'system', content: SYSTEM_PROMPT },
+			{
+				role: 'user',
+				content: [
+					{
+						type: 'text',
+						text: JSON.stringify({
+							context,
+							currentPage: serializePage(page),
+						}),
+					},
+					{
+						type: 'image_url',
+						image_url: {
+							url: pageImageDataUrl,
+							detail: 'high',
+						},
+					},
+				],
+			},
+		],
+	};
+
+	// requestUrl buffers the entire body, so the Fetch stream is required for SSE.
+	const requestWindow: Window = activeWindow;
+	const response = await requestWindow.fetch(endpoint, {
 		method: 'POST',
-		contentType: 'application/json',
 		headers: {
 			Authorization: `Bearer ${config.apiKey}`,
+			'Content-Type': 'application/json',
 		},
-		body: JSON.stringify({
-			model: config.modelId,
-			stream: false,
-			max_tokens: 16_384,
-			response_format: { type: 'json_object' },
-			messages: [
-				{ role: 'system', content: SYSTEM_PROMPT },
-				{
-					role: 'user',
-					content: [
-						{
-							type: 'text',
-							text: JSON.stringify({
-								context,
-								currentPage: serializePage(page),
-							}),
-						},
-						{
-							type: 'image_url',
-							image_url: {
-								url: pageImageDataUrl,
-								detail: 'high',
-							},
-						},
-					],
-				},
-			],
-		}),
-		throw: false,
+		body: JSON.stringify(requestBody),
+		signal: options.signal,
 	});
 
-	if (response.status < 200 || response.status >= 300) {
+	if (!response.ok) {
 		throw new Error(
 			`Translation request for page ${page.pageNumber} failed with HTTP ${response.status}.`,
 		);
 	}
 
-	const responseBody = parseJson(response.text, 'The model returned invalid JSON.');
-	const assistant = readAssistantMessage(responseBody);
-	const payload = parseJsonPayload(assistant.content, assistant.finishReason);
-	const translatedBlocks = readTranslationBlocks(payload);
+	const translatedBlocks = await readTranslationResponse(response, options.onBlock);
 	validateAndCompleteTranslation(page.blocks, translatedBlocks);
 	sortTranslationBlocks(page.blocks, translatedBlocks);
 	return { blocks: translatedBlocks };
@@ -126,6 +128,179 @@ function serializePage(page: ParsedPage): {
 	};
 }
 
+async function readTranslationResponse(
+	response: Response,
+	onBlock: TranslationStreamOptions['onBlock'],
+): Promise<TranslationBlock[]> {
+	const contentType = response.headers.get('content-type') ?? '';
+	if (!contentType.includes('text/event-stream')) {
+		return readBufferedTranslation(await response.text(), onBlock);
+	}
+	if (!response.body) {
+		throw new Error('The translation response does not provide a readable stream.');
+	}
+
+	const scanner = new JsonObjectScanner();
+	const blocks: TranslationBlock[] = [];
+	await readEventStream(response.body, async (content) => {
+		for (const value of scanner.push(content)) {
+			for (const block of readStreamedBlocks(value)) {
+				blocks.push(block);
+				await onBlock?.(block, blocks.length - 1);
+			}
+		}
+	});
+	scanner.finish();
+	if (blocks.length === 0) {
+		throw new Error('The model returned no translation blocks.');
+	}
+	return blocks;
+}
+
+async function readBufferedTranslation(
+	text: string,
+	onBlock: TranslationStreamOptions['onBlock'],
+): Promise<TranslationBlock[]> {
+	const responseBody = parseJson(text, 'The model returned invalid JSON.');
+	const assistant = readAssistantMessage(responseBody);
+	const scanner = new JsonObjectScanner();
+	const values = scanner.push(assistant.content);
+	scanner.finish();
+	const blocks = values.flatMap(readStreamedBlocks);
+	if (blocks.length === 0) {
+		throw new Error(
+			`The translation contains no valid blocks (finish: ${assistant.finishReason}).`,
+		);
+	}
+	for (const [index, block] of blocks.entries()) {
+		await onBlock?.(block, index);
+	}
+	return blocks;
+}
+
+async function readEventStream(
+	stream: ReadableStream<Uint8Array>,
+	onContent: (content: string) => Promise<void>,
+): Promise<void> {
+	const reader = stream.getReader();
+	const decoder = new TextDecoder();
+	let buffer = '';
+
+	while (true) {
+		const { done, value } = await reader.read();
+		if (done) {
+			buffer += decoder.decode();
+			break;
+		}
+		buffer += decoder.decode(value, { stream: true });
+		let boundary = findEventBoundary(buffer);
+		while (boundary) {
+			const event = buffer.slice(0, boundary.index);
+			buffer = buffer.slice(boundary.index + boundary.length);
+			await processServerEvent(event, onContent);
+			boundary = findEventBoundary(buffer);
+		}
+	}
+	if (buffer.trim()) {
+		await processServerEvent(buffer, onContent);
+	}
+}
+
+function findEventBoundary(value: string): { index: number; length: number } | null {
+	const windowsIndex = value.indexOf('\r\n\r\n');
+	const unixIndex = value.indexOf('\n\n');
+	if (windowsIndex < 0 && unixIndex < 0) {
+		return null;
+	}
+	if (windowsIndex >= 0 && (unixIndex < 0 || windowsIndex < unixIndex)) {
+		return { index: windowsIndex, length: 4 };
+	}
+	return { index: unixIndex, length: 2 };
+}
+
+async function processServerEvent(
+	event: string,
+	onContent: (content: string) => Promise<void>,
+): Promise<void> {
+	const data = event
+		.split(/\r?\n/u)
+		.filter((line) => line.startsWith('data:'))
+		.map((line) => line.slice(5).trimStart())
+		.join('\n')
+		.trim();
+	if (!data || data === '[DONE]') {
+		return;
+	}
+
+	const payload = parseJson(data, 'The API returned an invalid stream event.');
+	if (isRecord(payload) && isRecord(payload.error)) {
+		const message = typeof payload.error.message === 'string'
+			? payload.error.message
+			: 'The API stream returned an error.';
+		throw new Error(message);
+	}
+	if (!isRecord(payload) || !Array.isArray(payload.choices)) {
+		return;
+	}
+	const choice: unknown = payload.choices[0];
+	if (!isRecord(choice) || !isRecord(choice.delta)) {
+		return;
+	}
+	if (typeof choice.delta.content === 'string' && choice.delta.content) {
+		await onContent(choice.delta.content);
+	}
+}
+
+class JsonObjectScanner {
+	private current = '';
+	private depth = 0;
+	private inString = false;
+	private escaped = false;
+
+	push(chunk: string): unknown[] {
+		const values: unknown[] = [];
+		for (const character of chunk) {
+			if (this.depth === 0) {
+				if (character === '{') {
+					this.current = character;
+					this.depth = 1;
+				}
+				continue;
+			}
+
+			this.current += character;
+			if (this.inString) {
+				if (this.escaped) {
+					this.escaped = false;
+				} else if (character === '\\') {
+					this.escaped = true;
+				} else if (character === '"') {
+					this.inString = false;
+				}
+				continue;
+			}
+			if (character === '"') {
+				this.inString = true;
+			} else if (character === '{') {
+				this.depth += 1;
+			} else if (character === '}') {
+				this.depth -= 1;
+				if (this.depth === 0) {
+					values.push(parseStreamedJson(this.current));
+					this.current = '';
+				}
+			}
+		}
+		return values;
+	}
+
+	finish(): void {
+		if (this.depth !== 0 || this.inString) {
+			throw new Error('The streamed translation ended inside a JSON block.');
+		}
+	}
+}
+
 interface AssistantMessage {
 	content: string;
 	finishReason: string;
@@ -148,28 +323,29 @@ function readAssistantMessage(value: unknown): AssistantMessage {
 	return { content: firstChoice.message.content, finishReason };
 }
 
-function readTranslationBlocks(value: unknown): TranslationBlock[] {
-	if (!isRecord(value) || !Array.isArray(value.blocks)) {
-		throw new Error('The translation response does not contain a blocks array.');
+function readStreamedBlocks(value: unknown): TranslationBlock[] {
+	if (isRecord(value) && Array.isArray(value.blocks)) {
+		return value.blocks.map(readTranslationBlock);
 	}
+	return [readTranslationBlock(value)];
+}
 
-	return value.blocks.map((block) => {
-		if (
-			!isRecord(block) ||
-			!isStringArray(block.sourceBlockIds) ||
-			block.sourceBlockIds.length === 0 ||
-			typeof block.kind !== 'string' ||
-			!isBlockKind(block.kind) ||
-			!Array.isArray(block.segments)
-		) {
-			throw new Error('A translated block has an invalid shape.');
-		}
-		return {
-			sourceBlockIds: block.sourceBlockIds,
-			kind: block.kind,
-			segments: block.segments.map(readTranslationSegment),
-		};
-	});
+function readTranslationBlock(value: unknown): TranslationBlock {
+	if (
+		!isRecord(value) ||
+		!isStringArray(value.sourceBlockIds) ||
+		value.sourceBlockIds.length === 0 ||
+		typeof value.kind !== 'string' ||
+		!isBlockKind(value.kind) ||
+		!Array.isArray(value.segments)
+	) {
+		throw new Error('A translated block has an invalid shape.');
+	}
+	return {
+		sourceBlockIds: value.sourceBlockIds,
+		kind: value.kind,
+		segments: value.segments.map(readTranslationSegment),
+	};
 }
 
 function readTranslationSegment(value: unknown): TranslationSegment {
@@ -359,39 +535,64 @@ function isStringArray(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every((item) => typeof item === 'string');
 }
 
-function parseJsonPayload(content: string, finishReason: string): unknown {
-	const stripped = stripCodeFence(content);
-	const objectStart = stripped.indexOf('{');
-	const objectEnd = stripped.lastIndexOf('}');
-	const candidates = [
-		stripped,
-		objectStart >= 0 && objectEnd > objectStart
-			? stripped.slice(objectStart, objectEnd + 1)
-			: '',
-	];
-
-	for (const candidate of candidates) {
-		if (!candidate) {
-			continue;
-		}
+function parseStreamedJson(value: string): unknown {
+	try {
+		return JSON.parse(value) as unknown;
+	} catch {
 		try {
-			return JSON.parse(candidate) as unknown;
+			return JSON.parse(escapeInvalidJsonStringContent(value)) as unknown;
 		} catch {
-			// Try the next bounded candidate.
+			throw new Error('A streamed translation block is invalid JSON.');
 		}
 	}
-
-	throw new Error(
-		`The translation is not valid JSON (finish: ${finishReason}, ${content.length} characters).`,
-	);
 }
 
-function stripCodeFence(value: string): string {
-	const trimmed = value.trim();
-	if (!trimmed.startsWith('```')) {
-		return trimmed;
+function escapeInvalidJsonStringContent(value: string): string {
+	let result = '';
+	let inString = false;
+	let escaped = false;
+
+	for (let index = 0; index < value.length; index += 1) {
+		const character = value[index] ?? '';
+		if (!inString) {
+			result += character;
+			if (character === '"') {
+				inString = true;
+			}
+			continue;
+		}
+		if (escaped) {
+			result += character;
+			escaped = false;
+			continue;
+		}
+		if (character === '"') {
+			result += character;
+			inString = false;
+			continue;
+		}
+		if (character === '\n' || character === '\r') {
+			result += '\\n';
+			continue;
+		}
+		if (character !== '\\') {
+			result += character;
+			continue;
+		}
+
+		const next = value[index + 1] ?? '';
+		const validSimpleEscape = '"\\/bfnrt'.includes(next);
+		const validUnicodeEscape = next === 'u' && /^[0-9A-Fa-f]{4}$/u.test(
+			value.slice(index + 2, index + 6),
+		);
+		if (validSimpleEscape || validUnicodeEscape) {
+			result += character;
+			escaped = true;
+		} else {
+			result += '\\\\';
+		}
 	}
-	return trimmed.replace(/^```(?:json)?\s*/u, '').replace(/\s*```$/u, '');
+	return result;
 }
 
 function parseJson(value: string, errorMessage: string): unknown {

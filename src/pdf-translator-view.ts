@@ -3,7 +3,6 @@ import {
 	finishRenderMath,
 	loadMathJax,
 	Notice,
-	PluginManifest,
 	renderMath,
 	setIcon,
 	TFile,
@@ -16,7 +15,7 @@ import {
 	PdfLoadingTask,
 	renderPdfPage,
 } from './pdf-document';
-import { loadRuntimeConfig } from './runtime-config';
+import { RuntimeConfig } from './runtime-config';
 import {
 	PageTranslationContext,
 	translatePage,
@@ -25,6 +24,7 @@ import {
 	BlockKind,
 	ParsedPage,
 	SourceSegment,
+	TranslationBlock,
 	TranslationDocument,
 } from './types';
 
@@ -46,7 +46,7 @@ interface DocumentTranslationContext {
 }
 
 export class PdfTranslatorView extends FileView {
-	private readonly manifest: PluginManifest;
+	private readonly getRuntimeConfig: () => RuntimeConfig;
 	private pdfDocument: PdfDocument | null = null;
 	private loadingTask: PdfLoadingTask | null = null;
 	private pages: ParsedPage[] = [];
@@ -55,19 +55,25 @@ export class PdfTranslatorView extends FileView {
 	private pageStates = new Map<number, PageTranslationState>();
 	private pageRequestGenerations = new Map<number, number>();
 	private pageRenderPromises = new Map<number, Promise<void>>();
+	private pageAbortControllers = new Map<number, AbortController>();
 	private segmentElements = new Map<string, Set<HTMLElement>>();
+	private outlineItems = new Map<number, HTMLElement[]>();
 	private activeSegmentIds = new Set<string>();
 	private statusEl: HTMLElement | null = null;
+	private zoomLabelEl: HTMLElement | null = null;
 	private scrollRoot: HTMLElement | null = null;
 	private scrollWindow: Window | null = null;
 	private scrollHandler: (() => void) | null = null;
 	private scrollEndHandler: (() => void) | null = null;
 	private visibilityTimer: number | null = null;
 	private loadGeneration = 0;
+	private zoom = 1;
+	private outlineCollapsed = false;
+	private assistantCollapsed = false;
 
-	constructor(leaf: WorkspaceLeaf, manifest: PluginManifest) {
+	constructor(leaf: WorkspaceLeaf, getRuntimeConfig: () => RuntimeConfig) {
 		super(leaf);
-		this.manifest = manifest;
+		this.getRuntimeConfig = getRuntimeConfig;
 		this.navigation = true;
 	}
 
@@ -110,6 +116,8 @@ export class PdfTranslatorView extends FileView {
 			}
 
 			this.documentContext = extractDocumentContext(this.pages);
+			this.renderOutline(this.pages);
+			this.renderAssistantPanel();
 			const documentEl = this.renderPageShells(this.pages);
 			this.setStatus('Ready', 'complete');
 			this.observeVisiblePages(documentEl, generation);
@@ -123,6 +131,7 @@ export class PdfTranslatorView extends FileView {
 	async onUnloadFile(_file: TFile): Promise<void> {
 		this.loadGeneration += 1;
 		this.disconnectVisibilityTracking();
+		this.abortPageRequests();
 		await this.disposePdf();
 		this.pages = [];
 		this.translationPages.clear();
@@ -130,29 +139,218 @@ export class PdfTranslatorView extends FileView {
 		this.pageRequestGenerations.clear();
 		this.pageRenderPromises.clear();
 		this.segmentElements.clear();
+		this.outlineItems.clear();
 	}
 
 	private resetView(file: TFile): void {
 		this.disconnectVisibilityTracking();
+		this.abortPageRequests();
 		this.contentEl.empty();
 		this.contentEl.addClass('pdf-translator-view');
+		this.contentEl.toggleClass('is-outline-collapsed', this.outlineCollapsed);
+		this.contentEl.toggleClass('is-assistant-collapsed', this.assistantCollapsed);
 		this.translationPages.clear();
 		this.pageStates.clear();
 		this.pageRequestGenerations.clear();
 		this.pageRenderPromises.clear();
 		this.segmentElements.clear();
+		this.outlineItems.clear();
 		this.activeSegmentIds.clear();
 		this.documentContext = { title: '', abstract: '' };
 
 		const toolbar = this.contentEl.createDiv({ cls: 'pdf-translator-toolbar' });
-		const identity = toolbar.createDiv({ cls: 'pdf-translator-identity' });
+		const leftTools = toolbar.createDiv({ cls: 'pdf-translator-toolbar-group' });
+		this.createToolbarButton(leftTools, 'panel-left', 'Toggle outline', () => {
+			this.outlineCollapsed = !this.outlineCollapsed;
+			this.contentEl.toggleClass('is-outline-collapsed', this.outlineCollapsed);
+		});
+		const identity = leftTools.createDiv({ cls: 'pdf-translator-identity' });
 		identity.createDiv({ cls: 'pdf-translator-title', text: file.basename });
 		this.statusEl = identity.createDiv({
 			cls: 'pdf-translator-status',
 			attr: { role: 'status', 'aria-live': 'polite' },
 		});
 
-		this.contentEl.createDiv({ cls: 'pdf-translator-document' });
+		const zoomTools = toolbar.createDiv({ cls: 'pdf-translator-zoom-tools' });
+		this.createToolbarButton(zoomTools, 'minus', 'Zoom out', () => {
+			this.setZoom(this.zoom - 0.1);
+		});
+		this.zoomLabelEl = zoomTools.createSpan({
+			cls: 'pdf-translator-zoom-label',
+			text: '100%',
+		});
+		this.createToolbarButton(zoomTools, 'plus', 'Zoom in', () => {
+			this.setZoom(this.zoom + 0.1);
+		});
+		this.createToolbarButton(zoomTools, 'scan', 'Reset zoom', () => {
+			this.setZoom(1);
+		});
+
+		const rightTools = toolbar.createDiv({ cls: 'pdf-translator-toolbar-group' });
+		this.createToolbarButton(rightTools, 'panel-right', 'Toggle AI assistant', () => {
+			this.assistantCollapsed = !this.assistantCollapsed;
+			this.contentEl.toggleClass('is-assistant-collapsed', this.assistantCollapsed);
+		});
+
+		const workspace = this.contentEl.createDiv({ cls: 'pdf-translator-workspace' });
+		workspace.createEl('aside', {
+			cls: 'pdf-translator-side-panel pdf-translator-outline-panel',
+			attr: { 'aria-label': 'Document outline' },
+		});
+		workspace.createDiv({ cls: 'pdf-translator-document' });
+		workspace.createEl('aside', {
+			cls: 'pdf-translator-side-panel pdf-translator-assistant-panel',
+			attr: { 'aria-label': 'AI summary and chat' },
+		});
+	}
+
+	private createToolbarButton(
+		container: HTMLElement,
+		icon: string,
+		label: string,
+		onClick: () => void,
+	): HTMLButtonElement {
+		const button = container.createEl('button', {
+			cls: 'clickable-icon pdf-translator-toolbar-button',
+			attr: {
+				type: 'button',
+				'aria-label': label,
+				'data-tooltip-position': 'bottom',
+			},
+		});
+		setIcon(button, icon);
+		button.addEventListener('click', onClick);
+		return button;
+	}
+
+	private setZoom(value: number): void {
+		this.zoom = Math.min(1.6, Math.max(0.6, Math.round(value * 10) / 10));
+		this.zoomLabelEl?.setText(`${Math.round(this.zoom * 100)}%`);
+		for (const { pageEl } of this.translationPages.values()) {
+			pageEl.style.width = `${this.zoom * 100}%`;
+		}
+		this.scheduleVisiblePageScan(this.loadGeneration);
+	}
+
+	private renderOutline(pages: ParsedPage[]): void {
+		const panel = this.contentEl.querySelector<HTMLElement>(
+			'.pdf-translator-outline-panel',
+		);
+		if (!panel) {
+			return;
+		}
+		panel.empty();
+		const header = panel.createDiv({ cls: 'pdf-translator-panel-header' });
+		header.createEl('h2', { text: 'Outline' });
+		this.createToolbarButton(header, 'panel-left-close', 'Collapse outline', () => {
+			this.outlineCollapsed = true;
+			this.contentEl.addClass('is-outline-collapsed');
+		});
+		const navigation = panel.createEl('nav', {
+			cls: 'pdf-translator-outline-list',
+			attr: { 'aria-label': 'Paper sections' },
+		});
+
+		for (const page of pages) {
+			for (const block of page.blocks) {
+				if (block.kind !== 'heading') {
+					continue;
+				}
+				const rawText = getBlockText(block).replace(/\s+/gu, ' ').trim();
+				if (!isOutlineHeading(rawText)) {
+					continue;
+				}
+				const text = formatOutlineHeading(rawText);
+				const button = navigation.createEl('button', {
+					cls: 'pdf-translator-outline-item',
+					text,
+					attr: {
+						type: 'button',
+						'aria-label': `${text}, page ${page.pageNumber}`,
+					},
+				});
+				button.dataset.pageNumber = String(page.pageNumber);
+				button.addEventListener('click', () => {
+					this.translationPages.get(page.pageNumber)?.pageEl.scrollIntoView({
+						behavior: 'smooth',
+						block: 'start',
+					});
+				});
+				const pageItems = this.outlineItems.get(page.pageNumber) ?? [];
+				pageItems.push(button);
+				this.outlineItems.set(page.pageNumber, pageItems);
+			}
+		}
+	}
+
+	private renderAssistantPanel(): void {
+		const panel = this.contentEl.querySelector<HTMLElement>(
+			'.pdf-translator-assistant-panel',
+		);
+		if (!panel) {
+			return;
+		}
+		panel.empty();
+		const header = panel.createDiv({ cls: 'pdf-translator-panel-header' });
+		header.createEl('h2', { text: 'AI assistant' });
+		this.createToolbarButton(header, 'panel-right-close', 'Collapse AI assistant', () => {
+			this.assistantCollapsed = true;
+			this.contentEl.addClass('is-assistant-collapsed');
+		});
+
+		const content = panel.createDiv({ cls: 'pdf-translator-assistant-content' });
+		const terms = getTitleTerms(this.documentContext.title);
+		this.createAssistantSection(content, 'Key terms', (body) => {
+			const termList = body.createDiv({ cls: 'pdf-translator-term-list' });
+			for (const term of terms) {
+				termList.createSpan({ cls: 'pdf-translator-term', text: term });
+			}
+		});
+		const sentences = splitSummarySentences(this.documentContext.abstract);
+		this.createAssistantSection(content, 'Three-line summary', (body) => {
+			const list = body.createEl('ol');
+			for (const sentence of sentences.slice(0, 3)) {
+				list.createEl('li', { text: sentence });
+			}
+		});
+		this.createAssistantSection(content, 'Summary', (body) => {
+			if (this.documentContext.title) {
+				body.createEl('h3', { text: this.documentContext.title });
+			}
+			for (const paragraph of this.documentContext.abstract.split(/\n{2,}/u)) {
+				if (paragraph.trim()) {
+					body.createEl('p', { text: paragraph.trim() });
+				}
+			}
+		});
+
+		const composer = panel.createDiv({ cls: 'pdf-translator-chat-composer' });
+		composer.createEl('textarea', {
+			attr: {
+				placeholder: 'Ask about this paper',
+				'aria-label': 'Ask about this paper',
+				disabled: 'true',
+			},
+		});
+		const send = composer.createEl('button', {
+			cls: 'clickable-icon pdf-translator-chat-send',
+			attr: { type: 'button', 'aria-label': 'Send message', disabled: 'true' },
+		});
+		setIcon(send, 'arrow-up');
+	}
+
+	private createAssistantSection(
+		container: HTMLElement,
+		title: string,
+		render: (body: HTMLElement) => void,
+	): void {
+		const section = container.createEl('details', {
+			cls: 'pdf-translator-assistant-section',
+			attr: title === 'Summary' ? { open: '' } : undefined,
+		});
+		section.createEl('summary', { text: title });
+		const body = section.createDiv({ cls: 'pdf-translator-assistant-section-body' });
+		render(body);
 	}
 
 	private renderPageShells(pages: ParsedPage[]): HTMLElement {
@@ -172,6 +370,7 @@ export class PdfTranslatorView extends FileView {
 				},
 			});
 			pageEl.style.setProperty('--pdf-page-aspect', String(page.width / page.height));
+			pageEl.style.width = `${this.zoom * 100}%`;
 
 			const sourceColumn = pageEl.createDiv({
 				cls: 'pdf-translator-column pdf-translator-source-column',
@@ -287,18 +486,36 @@ export class PdfTranslatorView extends FileView {
 			return;
 		}
 		const rootRect = root.getBoundingClientRect();
+		let mostVisiblePage = 0;
+		let greatestVisibility = 0;
 		for (const [pageNumber, elements] of this.translationPages) {
-			if (this.pageStates.get(pageNumber) !== 'idle') {
-				continue;
-			}
 			const pageRect = elements.pageEl.getBoundingClientRect();
 			const visibleHeight = Math.max(
 				0,
 				Math.min(rootRect.bottom, pageRect.bottom) -
 					Math.max(rootRect.top, pageRect.top),
 			);
-			if (pageRect.height > 0 && visibleHeight / pageRect.height >= 0.35) {
+			const visibility = pageRect.height > 0 ? visibleHeight / pageRect.height : 0;
+			if (visibility > greatestVisibility) {
+				greatestVisibility = visibility;
+				mostVisiblePage = pageNumber;
+			}
+			if (
+				this.pageStates.get(pageNumber) === 'idle' &&
+				visibility >= 0.35
+			) {
 				void this.startPageTranslation(pageNumber, false, generation);
+			}
+		}
+		if (mostVisiblePage > 0) {
+			this.setActiveOutlinePage(mostVisiblePage);
+		}
+	}
+
+	private setActiveOutlinePage(pageNumber: number): void {
+		for (const [itemPage, items] of this.outlineItems) {
+			for (const item of items) {
+				item.toggleClass('is-active', itemPage === pageNumber);
 			}
 		}
 	}
@@ -322,6 +539,9 @@ export class PdfTranslatorView extends FileView {
 
 		const requestGeneration = (this.pageRequestGenerations.get(pageNumber) ?? 0) + 1;
 		this.pageRequestGenerations.set(pageNumber, requestGeneration);
+		this.pageAbortControllers.get(pageNumber)?.abort();
+		const abortController = new AbortController();
+		this.pageAbortControllers.set(pageNumber, abortController);
 		this.pageStates.set(pageNumber, 'loading');
 		this.setPageLoading(elements, 'Rendering page...');
 		this.setStatus(`Preparing page ${pageNumber}...`, 'working');
@@ -334,12 +554,30 @@ export class PdfTranslatorView extends FileView {
 
 			this.setPageLoading(elements, `Translating page ${pageNumber}...`);
 			this.setStatus(`Translating page ${pageNumber}...`, 'working');
-			const config = await loadRuntimeConfig(this.app, this.manifest);
+			await this.preparePageTranslationStream(elements);
+			const config = this.getRuntimeConfig();
 			const translations = await translatePage(
 				config,
 				elements.page,
 				this.getPageContext(pageNumber),
 				elements.canvas.toDataURL('image/png'),
+				{
+					signal: abortController.signal,
+					onBlock: async (block, index) => {
+						if (!this.isCurrentPageRequest(
+							pageNumber,
+							requestGeneration,
+							loadGeneration,
+						)) {
+							return;
+						}
+						await this.appendStreamedTranslationBlock(elements, block);
+						this.setStatus(
+							`Translating page ${pageNumber} · ${index + 1} blocks`,
+							'working',
+						);
+					},
+				},
 			);
 			if (!this.isCurrentPageRequest(pageNumber, requestGeneration, loadGeneration)) {
 				return;
@@ -354,6 +592,9 @@ export class PdfTranslatorView extends FileView {
 				this.renderPageTranslationError(elements, error);
 			}
 		} finally {
+			if (this.pageAbortControllers.get(pageNumber) === abortController) {
+				this.pageAbortControllers.delete(pageNumber);
+			}
 			if (this.isCurrentPageRequest(pageNumber, requestGeneration, loadGeneration)) {
 				elements.button.disabled = false;
 				elements.button.removeClass('is-loading');
@@ -421,10 +662,29 @@ export class PdfTranslatorView extends FileView {
 		elements.button.addClass('is-loading');
 		elements.bodyEl.empty();
 		elements.bodyEl.addClass('is-loading');
-		elements.bodyEl.removeClass('is-pending', 'is-error');
+		elements.bodyEl.removeClass('is-pending', 'is-error', 'is-streaming');
 		elements.bodyEl.setAttribute('aria-busy', 'true');
 		elements.bodyEl.setText(text);
 		this.pruneDetachedSegmentElements();
+	}
+
+	private async preparePageTranslationStream(
+		elements: TranslationPageElements,
+	): Promise<void> {
+		await loadMathJax();
+		elements.bodyEl.empty();
+		elements.bodyEl.removeClass('is-loading', 'is-pending', 'is-error');
+		elements.bodyEl.addClass('is-streaming');
+		elements.bodyEl.setAttribute('aria-busy', 'true');
+		this.pruneDetachedSegmentElements();
+	}
+
+	private async appendStreamedTranslationBlock(
+		elements: TranslationPageElements,
+		block: TranslationBlock,
+	): Promise<void> {
+		this.renderTranslationBlock(elements.bodyEl, elements.page, block);
+		await finishRenderMath();
 	}
 
 	private async renderPageTranslation(
@@ -434,44 +694,51 @@ export class PdfTranslatorView extends FileView {
 		await loadMathJax();
 		const { bodyEl, page } = elements;
 		bodyEl.empty();
-		bodyEl.removeClass('is-loading', 'is-pending', 'is-error');
+		bodyEl.removeClass('is-loading', 'is-pending', 'is-error', 'is-streaming');
 		bodyEl.setAttribute('aria-busy', 'false');
 
-		const sourceSegments = new Map(
-			page.segments.map((segment) => [segment.id, segment]),
-		);
 		for (const translatedBlock of translations.blocks) {
-			const blockEl = this.createTranslationBlock(bodyEl, translatedBlock.kind);
-
-			for (const segment of translatedBlock.segments) {
-				const sourceText = segment.sourceSegmentIds
-					.map((id) => sourceSegments.get(id)?.text ?? '')
-					.filter(Boolean)
-					.join(' ');
-				const segmentEl = blockEl.createSpan({
-					cls: 'pdf-translator-translation-segment',
-					attr: {
-						tabindex: '0',
-						'aria-label': `Translation for ${sourceText}`,
-					},
-				});
-				segmentEl.dataset.segmentId = segment.sourceSegmentIds[0] ?? '';
-				this.renderRichTranslation(segmentEl, segment.translation);
-				this.bindSegmentInteractions(
-					segmentEl,
-					segment.sourceSegmentIds,
-					true,
-				);
-				for (const segmentId of segment.sourceSegmentIds) {
-					this.registerSegmentElement(segmentId, segmentEl);
-				}
-				if (translatedBlock.kind !== 'display-math') {
-					blockEl.appendText(' ');
-				}
-			}
+			this.renderTranslationBlock(bodyEl, page, translatedBlock);
 		}
 
 		await finishRenderMath();
+	}
+
+	private renderTranslationBlock(
+		bodyEl: HTMLElement,
+		page: ParsedPage,
+		translatedBlock: TranslationBlock,
+	): void {
+		const sourceSegments = new Map(
+			page.segments.map((segment) => [segment.id, segment]),
+		);
+		const blockEl = this.createTranslationBlock(bodyEl, translatedBlock.kind);
+		for (const segment of translatedBlock.segments) {
+			const sourceText = segment.sourceSegmentIds
+				.map((id) => sourceSegments.get(id)?.text ?? '')
+				.filter(Boolean)
+				.join(' ');
+			const segmentEl = blockEl.createSpan({
+				cls: 'pdf-translator-translation-segment',
+				attr: {
+					tabindex: '0',
+					'aria-label': `Translation for ${sourceText}`,
+				},
+			});
+			segmentEl.dataset.segmentId = segment.sourceSegmentIds[0] ?? '';
+			this.renderRichTranslation(segmentEl, segment.translation);
+			this.bindSegmentInteractions(
+				segmentEl,
+				segment.sourceSegmentIds,
+				true,
+			);
+			for (const segmentId of segment.sourceSegmentIds) {
+				this.registerSegmentElement(segmentId, segmentEl);
+			}
+			if (translatedBlock.kind !== 'display-math') {
+				blockEl.appendText(' ');
+			}
+		}
 	}
 
 	private createTranslationBlock(
@@ -673,7 +940,7 @@ export class PdfTranslatorView extends FileView {
 		const message = getErrorMessage(error);
 		this.setStatus(`Page ${elements.page.pageNumber}: ${message}`, 'error');
 		elements.bodyEl.empty();
-		elements.bodyEl.removeClass('is-loading', 'is-pending');
+		elements.bodyEl.removeClass('is-loading', 'is-pending', 'is-streaming');
 		elements.bodyEl.addClass('is-error');
 		elements.bodyEl.setAttribute('aria-busy', 'false');
 		elements.bodyEl.setText(message);
@@ -689,6 +956,13 @@ export class PdfTranslatorView extends FileView {
 		state.createEl('h2', { text: 'Unable to open PDF' });
 		state.createEl('p', { text: message });
 		new Notice(message);
+	}
+
+	private abortPageRequests(): void {
+		for (const controller of this.pageAbortControllers.values()) {
+			controller.abort();
+		}
+		this.pageAbortControllers.clear();
 	}
 
 	private disconnectVisibilityTracking(): void {
@@ -723,6 +997,80 @@ export class PdfTranslatorView extends FileView {
 			await loadingTask.destroy();
 		}
 	}
+}
+
+function isOutlineHeading(value: string): boolean {
+	if (!value || value.length > 120) {
+		return false;
+	}
+	const normalized = repairSpacedHeading(value);
+	if (/^(abstract|published|table|figure)\b/iu.test(normalized)) {
+		return false;
+	}
+	if (/^(introduction|related work|method|methods|experiment|experiments|conclusion|conclusions|references|acknowledgements?)$/iu.test(normalized)) {
+		return true;
+	}
+	const match = /^\d+(?:\.\d+)*\s+(.+)$/u.exec(normalized);
+	if (!match?.[1] || match[1].split(/\s+/u).length > 12) {
+		return false;
+	}
+	const letters = [...match[1]].filter((character) => /\p{L}/u.test(character));
+	if (letters.length === 0) {
+		return false;
+	}
+	const uppercase = letters.filter(
+		(character) => character === character.toUpperCase(),
+	).length;
+	return uppercase / letters.length >= 0.72;
+}
+
+function formatOutlineHeading(value: string): string {
+	const normalized = repairSpacedHeading(value);
+	const match = /^(\d+(?:\.\d+)*)\s+(.+)$/u.exec(normalized);
+	const prefix = match?.[1] ? `${match[1]} ` : '';
+	const title = match?.[2] ?? normalized;
+	const formatted = title.toLowerCase().replace(
+		/(^|[\s-])\p{L}/gu,
+		(valuePart) => valuePart.toUpperCase(),
+	);
+	return `${prefix}${formatted}`
+		.replace(/\bAi\b/gu, 'AI')
+		.replace(/\bKnn\b/gu, 'KNN')
+		.replace(/\b3d\b/giu, '3D');
+}
+
+function repairSpacedHeading(value: string): string {
+	return value
+		.replace(/\b([A-Z])\s+(?=[A-Z])/gu, '$1')
+		.replace(/\s*-\s*/gu, '-')
+		.replace(/\s+/gu, ' ')
+		.trim();
+}
+
+function getTitleTerms(title: string): string[] {
+	const stopWords = new Set(['the', 'and', 'with', 'for', 'from', 'into', 'using']);
+	const terms: string[] = [];
+	for (const term of title.split(/[^\p{L}\p{N}-]+/u)) {
+		const normalized = term.trim();
+		if (
+			normalized.length < 3 ||
+			stopWords.has(normalized.toLowerCase()) ||
+			terms.some((existing) => existing.toLowerCase() === normalized.toLowerCase())
+		) {
+			continue;
+		}
+		terms.push(normalized);
+		if (terms.length === 8) {
+			break;
+		}
+	}
+	return terms;
+}
+
+function splitSummarySentences(value: string): string[] {
+	return (value.match(/[^.!?。！？]+[.!?。！？]?/gu) ?? [])
+		.map((sentence) => sentence.trim())
+		.filter(Boolean);
 }
 
 function extractDocumentContext(pages: ParsedPage[]): DocumentTranslationContext {

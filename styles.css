@@ -1,5 +1,5 @@
 .pdf-translator-view {
-	--pdf-translator-toolbar-height: 52px;
+	--pdf-translator-toolbar-height: 56px;
 	display: flex;
 	flex-direction: column;
 	height: 100%;
@@ -10,31 +10,54 @@
 }
 
 .pdf-translator-toolbar {
-	display: flex;
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
 	align-items: center;
-	justify-content: space-between;
+	flex: 0 0 var(--pdf-translator-toolbar-height);
 	min-height: var(--pdf-translator-toolbar-height);
-	padding: 0 var(--size-4-4);
+	padding: 0 var(--size-4-2);
 	border-bottom: var(--border-width) solid var(--background-modifier-border);
 	background: var(--background-primary);
 }
 
+.pdf-translator-toolbar-group,
+.pdf-translator-zoom-tools {
+	display: flex;
+	align-items: center;
+	gap: var(--size-4-1);
+	min-width: 0;
+}
+
+.pdf-translator-toolbar > .pdf-translator-toolbar-group:last-child {
+	justify-content: flex-end;
+}
+
+.pdf-translator-toolbar-button {
+	flex: 0 0 44px;
+	width: 44px;
+	height: 44px;
+}
+
 .pdf-translator-identity {
 	min-width: 0;
+	padding-left: var(--size-4-1);
 }
 
 .pdf-translator-title {
 	overflow: hidden;
-	font-size: var(--font-ui-medium);
+	font-size: var(--font-ui-small);
 	font-weight: var(--font-semibold);
 	text-overflow: ellipsis;
 	white-space: nowrap;
 }
 
 .pdf-translator-status {
-	margin-top: 2px;
+	overflow: hidden;
+	margin-top: 1px;
 	color: var(--text-muted);
 	font-size: var(--font-ui-smaller);
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 .pdf-translator-status[data-state='error'] {
@@ -45,30 +68,227 @@
 	color: var(--text-success);
 }
 
-.pdf-translator-action {
-	flex: 0 0 44px;
-	width: 44px;
-	height: 44px;
+.pdf-translator-zoom-tools {
+	justify-content: center;
+	padding: 0 var(--size-4-1);
+	border: var(--border-width) solid var(--background-modifier-border);
+	border-radius: var(--radius-s);
 }
 
-.pdf-translator-action.is-loading svg {
-	animation: pdf-translator-spin 1s linear infinite;
+.pdf-translator-zoom-tools .pdf-translator-toolbar-button {
+	flex-basis: 40px;
+	width: 40px;
+	height: 40px;
+}
+
+.pdf-translator-zoom-label {
+	flex: 0 0 56px;
+	font-size: var(--font-ui-small);
+	font-weight: var(--font-semibold);
+	font-variant-numeric: tabular-nums;
+	text-align: center;
+}
+
+.pdf-translator-workspace {
+	position: relative;
+	display: grid;
+	grid-template-columns: 236px minmax(0, 1fr) 320px;
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow: hidden;
+	transition: grid-template-columns 160ms ease;
+}
+
+.pdf-translator-view.is-outline-collapsed .pdf-translator-workspace {
+	grid-template-columns: 0 minmax(0, 1fr) 320px;
+}
+
+.pdf-translator-view.is-assistant-collapsed .pdf-translator-workspace {
+	grid-template-columns: 236px minmax(0, 1fr) 0;
+}
+
+.pdf-translator-view.is-outline-collapsed.is-assistant-collapsed .pdf-translator-workspace {
+	grid-template-columns: 0 minmax(0, 1fr) 0;
+}
+
+.pdf-translator-side-panel {
+	min-width: 0;
+	min-height: 0;
+	overflow: hidden;
+	background: var(--background-primary);
+}
+
+.pdf-translator-outline-panel {
+	border-right: var(--border-width) solid var(--background-modifier-border);
+}
+
+.pdf-translator-assistant-panel {
+	display: flex;
+	flex-direction: column;
+	border-left: var(--border-width) solid var(--background-modifier-border);
+}
+
+.pdf-translator-panel-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex: 0 0 52px;
+	min-width: 200px;
+	padding: 0 var(--size-4-2) 0 var(--size-4-4);
+	border-bottom: var(--border-width) solid var(--background-modifier-border);
+}
+
+.pdf-translator-panel-header h2 {
+	margin: 0;
+	font-size: var(--font-ui-medium);
+	font-weight: var(--font-semibold);
+	letter-spacing: 0;
+}
+
+.pdf-translator-panel-header .pdf-translator-toolbar-button {
+	flex-basis: 40px;
+	width: 40px;
+	height: 40px;
+}
+
+.pdf-translator-outline-list {
+	height: calc(100% - 52px);
+	overflow-y: auto;
+	padding: var(--size-4-2) 0 var(--size-4-6);
+	scrollbar-width: thin;
+}
+
+.pdf-translator-outline-item {
+	display: block;
+	width: 100%;
+	min-height: 38px;
+	padding: var(--size-4-2) var(--size-4-4);
+	border: 0;
+	border-left: 3px solid transparent;
+	border-radius: 0;
+	background: transparent;
+	color: var(--text-muted);
+	font-size: var(--font-ui-small);
+	line-height: 1.4;
+	text-align: left;
+}
+
+.pdf-translator-outline-item:hover {
+	background: var(--background-modifier-hover);
+	color: var(--text-normal);
+}
+
+.pdf-translator-outline-item.is-active {
+	border-left-color: var(--interactive-accent);
+	background: var(--background-secondary);
+	color: var(--text-normal);
+	font-weight: var(--font-medium);
+}
+
+.pdf-translator-assistant-content {
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow-y: auto;
+	scrollbar-width: thin;
+}
+
+.pdf-translator-assistant-section {
+	border-bottom: var(--border-width) solid var(--background-modifier-border);
+}
+
+.pdf-translator-assistant-section > summary {
+	min-height: 50px;
+	padding: var(--size-4-4);
+	cursor: pointer;
+	font-size: var(--font-ui-medium);
+	font-weight: var(--font-semibold);
+	list-style-position: inside;
+}
+
+.pdf-translator-assistant-section-body {
+	padding: 0 var(--size-4-4) var(--size-4-5);
+	color: var(--text-normal);
+	font-size: var(--font-ui-small);
+	line-height: 1.7;
+}
+
+.pdf-translator-assistant-section-body h3 {
+	margin: 0 0 var(--size-4-4);
+	font-size: var(--font-ui-large);
+	line-height: 1.45;
+	letter-spacing: 0;
+}
+
+.pdf-translator-assistant-section-body p {
+	margin: 0 0 var(--size-4-3);
+}
+
+.pdf-translator-assistant-section-body ol {
+	margin: 0;
+	padding-left: 1.5em;
+}
+
+.pdf-translator-assistant-section-body li {
+	margin-bottom: var(--size-4-2);
+}
+
+.pdf-translator-term-list {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--size-4-2);
+}
+
+.pdf-translator-term {
+	padding: var(--size-4-1) var(--size-4-3);
+	border-radius: 999px;
+	background: var(--background-secondary);
+	color: var(--text-normal);
+}
+
+.pdf-translator-chat-composer {
+	position: relative;
+	flex: 0 0 116px;
+	margin: var(--size-4-3);
+	border: var(--border-width) solid var(--background-modifier-border);
+	border-radius: var(--radius-s);
+	background: var(--background-primary);
+}
+
+.pdf-translator-chat-composer textarea {
+	width: 100%;
+	height: 100%;
+	padding: var(--size-4-3) 52px var(--size-4-3) var(--size-4-3);
+	border: 0;
+	background: transparent;
+	box-shadow: none;
+	resize: none;
+}
+
+.pdf-translator-chat-send {
+	position: absolute;
+	right: var(--size-4-2);
+	bottom: var(--size-4-2);
+	width: 40px;
+	height: 40px;
 }
 
 .pdf-translator-document {
-	flex: 1;
+	min-width: 0;
+	min-height: 0;
 	overflow: auto;
 	padding: 0;
+	background: var(--background-secondary);
 	scrollbar-gutter: stable;
+	overscroll-behavior: contain;
 }
 
 .pdf-translator-page {
 	display: grid;
-	grid-template-columns: minmax(0, 1.85fr) minmax(320px, 1fr);
+	grid-template-columns: minmax(0, 1.72fr) minmax(300px, 1fr);
 	align-items: stretch;
-	width: min(1880px, 100%);
-	aspect-ratio: calc(var(--pdf-page-aspect) * 2.85 / 1.85);
-	margin: 0 auto var(--size-4-3);
+	min-width: 760px;
+	aspect-ratio: calc(var(--pdf-page-aspect) * 2.72 / 1.72);
+	margin: 0 auto var(--size-4-2);
 	background: var(--background-primary);
 	overflow: hidden;
 }
@@ -136,18 +356,17 @@
 	display: grid;
 	grid-template-columns: 1fr auto 1fr;
 	align-items: center;
-	flex: 0 0 58px;
-	min-height: 58px;
-	padding: 0 var(--size-4-3);
+	flex: 0 0 52px;
+	min-height: 52px;
+	padding: 0 var(--size-4-2);
 	border-bottom: var(--border-width) solid var(--background-modifier-border);
 	background: var(--background-primary);
 }
 
 .pdf-translator-page-mode {
 	display: flex;
-	flex-direction: column;
-	align-items: flex-start;
-	gap: 2px;
+	align-items: center;
+	gap: var(--size-4-1);
 	color: var(--text-muted);
 	font-size: var(--font-ui-smaller);
 	font-weight: var(--font-medium);
@@ -157,7 +376,7 @@
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
-	min-width: 34px;
+	min-width: 32px;
 	height: 20px;
 	padding: 0 var(--size-4-1);
 	border-radius: var(--radius-s);
@@ -178,6 +397,16 @@
 	justify-content: flex-end;
 }
 
+.pdf-translator-action {
+	flex: 0 0 40px;
+	width: 40px;
+	height: 40px;
+}
+
+.pdf-translator-action.is-loading svg {
+	animation: pdf-translator-spin 1s linear infinite;
+}
+
 .pdf-translator-page-actions .pdf-translator-action {
 	border: var(--border-width) solid var(--background-modifier-border);
 	border-radius: var(--radius-s);
@@ -194,7 +423,7 @@
 	overscroll-behavior: contain;
 	font-family: var(--font-text-theme);
 	font-size: var(--font-text-size);
-	line-height: 1.9;
+	line-height: 1.85;
 }
 
 .pdf-translator-translation-body.is-pending,
@@ -205,6 +434,17 @@
 	color: var(--text-muted);
 	font-size: var(--font-ui-medium);
 	text-align: center;
+}
+
+.pdf-translator-translation-body.is-streaming::after {
+	display: inline-block;
+	width: 0.55em;
+	height: 1em;
+	margin-left: 0.25em;
+	background: var(--text-accent);
+	content: '';
+	vertical-align: -0.12em;
+	animation: pdf-translator-pulse 900ms steps(1) infinite;
 }
 
 .pdf-translator-translation-body.is-error {
@@ -312,9 +552,39 @@
 	height: 40px;
 }
 
-@container (max-width: 820px) {
+@container (max-width: 1280px) {
+	.pdf-translator-workspace {
+		grid-template-columns: 204px minmax(0, 1fr) 280px;
+	}
+
+	.pdf-translator-view.is-outline-collapsed .pdf-translator-workspace {
+		grid-template-columns: 0 minmax(0, 1fr) 280px;
+	}
+
+	.pdf-translator-view.is-assistant-collapsed .pdf-translator-workspace {
+		grid-template-columns: 204px minmax(0, 1fr) 0;
+	}
+
+	.pdf-translator-view.is-outline-collapsed.is-assistant-collapsed .pdf-translator-workspace {
+		grid-template-columns: 0 minmax(0, 1fr) 0;
+	}
+}
+
+@container (max-width: 860px) {
+	.pdf-translator-workspace,
+	.pdf-translator-view.is-outline-collapsed .pdf-translator-workspace,
+	.pdf-translator-view.is-assistant-collapsed .pdf-translator-workspace,
+	.pdf-translator-view.is-outline-collapsed.is-assistant-collapsed .pdf-translator-workspace {
+		grid-template-columns: minmax(0, 1fr);
+	}
+
+	.pdf-translator-side-panel {
+		display: none;
+	}
+
 	.pdf-translator-page {
 		grid-template-columns: minmax(0, 1fr);
+		min-width: 0;
 		aspect-ratio: auto;
 		overflow: visible;
 	}
@@ -342,5 +612,11 @@
 @keyframes pdf-translator-spin {
 	to {
 		transform: rotate(360deg);
+	}
+}
+
+@keyframes pdf-translator-pulse {
+	50% {
+		opacity: 0;
 	}
 }

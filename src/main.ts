@@ -3,12 +3,25 @@ import {
 	PDF_TRANSLATOR_VIEW_TYPE,
 	PdfTranslatorView,
 } from './pdf-translator-view';
+import { getRuntimeConfig } from './runtime-config';
+import {
+	DEFAULT_SETTINGS,
+	PdfTranslatorSettings,
+	PdfTranslatorSettingTab,
+} from './settings';
 
 export default class PdfTranslatorPlugin extends Plugin {
-	onload(): void {
+	settings!: PdfTranslatorSettings;
+
+	async onload(): Promise<void> {
+		await this.loadSettings();
+		this.addSettingTab(new PdfTranslatorSettingTab(this.app, this));
 		this.registerView(
 			PDF_TRANSLATOR_VIEW_TYPE,
-			(leaf) => new PdfTranslatorView(leaf, this.manifest),
+			(leaf) => new PdfTranslatorView(
+				leaf,
+				() => getRuntimeConfig(this.app, this.settings),
+			),
 		);
 
 		this.addCommand({
@@ -50,6 +63,18 @@ export default class PdfTranslatorPlugin extends Plugin {
 			}
 			void this.openTranslator(file);
 		});
+	}
+
+	async saveSettings(): Promise<void> {
+		await this.saveData(this.settings);
+	}
+
+	private async loadSettings(): Promise<void> {
+		this.settings = Object.assign(
+			{},
+			DEFAULT_SETTINGS,
+			(await this.loadData()) as Partial<PdfTranslatorSettings>,
+		);
 	}
 
 	private async openTranslator(file: TFile): Promise<void> {

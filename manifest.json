@@ -2,7 +2,7 @@
 	"id": "sample-plugin",
 	"name": "PDF Translator",
 	"version": "1.0.0",
-	"minAppVersion": "1.7.2",
+	"minAppVersion": "1.11.4",
 	"description": "Read and translate academic PDFs with precise source alignment.",
 	"author": "ju",
 	"isDesktopOnly": false

@@ -1,4 +1,5 @@
-import { App, normalizePath, PluginManifest } from 'obsidian';
+import { App } from 'obsidian';
+import { PdfTranslatorSettings } from './settings';
 
 export interface RuntimeConfig {
 	apiKey: string;
@@ -6,69 +7,43 @@ export interface RuntimeConfig {
 	modelId: string;
 }
 
-const REQUIRED_KEYS = ['API_KEY', 'BASE_URL', 'MODEL_ID'] as const;
-
-export async function loadRuntimeConfig(
+export function getRuntimeConfig(
 	app: App,
-	manifest: PluginManifest,
-): Promise<RuntimeConfig> {
-	if (!manifest.dir) {
-		throw new Error('Plugin directory is unavailable.');
+	settings: PdfTranslatorSettings,
+): RuntimeConfig {
+	const baseUrl = settings.apiBaseUrl.trim().replace(/\/+$/u, '');
+	const modelId = settings.modelId.trim();
+	const secretId = settings.apiKeySecretId.trim();
+
+	if (!baseUrl) {
+		throw new Error('API base URL is missing. Configure it in the plugin settings.');
+	}
+	validateBaseUrl(baseUrl);
+	if (!modelId) {
+		throw new Error('Model ID is missing. Configure it in the plugin settings.');
+	}
+	if (!secretId) {
+		throw new Error('API key secret is missing. Select one in the plugin settings.');
 	}
 
-	const envPath = normalizePath(`${manifest.dir}/.env`);
-	let source: string;
-	try {
-		source = await app.vault.adapter.read(envPath);
-	} catch {
-		throw new Error(`Missing ${envPath}. Create it from .env.example.`);
+	const apiKey = app.secretStorage.getSecret(secretId);
+	if (!apiKey) {
+		throw new Error(
+			`API key secret "${secretId}" is unavailable on this device. Add it in Settings → Keychain.`,
+		);
 	}
 
-	const values = parseEnv(source);
-	for (const key of REQUIRED_KEYS) {
-		if (!values[key]) {
-			throw new Error(`${key} is missing from ${envPath}.`);
-		}
-	}
-
-	const apiKey = values.API_KEY;
-	const baseUrl = values.BASE_URL;
-	const modelId = values.MODEL_ID;
-	if (!apiKey || !baseUrl || !modelId) {
-		throw new Error(`The runtime configuration in ${envPath} is incomplete.`);
-	}
-
-	return {
-		apiKey,
-		baseUrl: baseUrl.replace(/\/+$/, ''),
-		modelId,
-	};
+	return { apiKey, baseUrl, modelId };
 }
 
-function parseEnv(source: string): Record<string, string> {
-	const result: Record<string, string> = {};
-
-	for (const rawLine of source.split(/\r?\n/u)) {
-		const line = rawLine.trim();
-		if (!line || line.startsWith('#')) {
-			continue;
-		}
-
-		const separator = line.indexOf('=');
-		if (separator <= 0) {
-			continue;
-		}
-
-		const key = line.slice(0, separator).trim();
-		let value = line.slice(separator + 1).trim();
-		if (
-			(value.startsWith('"') && value.endsWith('"')) ||
-			(value.startsWith("'") && value.endsWith("'"))
-		) {
-			value = value.slice(1, -1);
-		}
-		result[key] = value;
+function validateBaseUrl(value: string): void {
+	let url: URL;
+	try {
+		url = new URL(value);
+	} catch {
+		throw new Error('API base URL must be a valid URL.');
 	}
-
-	return result;
+	if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+		throw new Error('API base URL must use HTTP or HTTPS.');
+	}
 }
