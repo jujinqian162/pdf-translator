@@ -1,92 +1,150 @@
-# Obsidian Sample Plugin
+# PDF Translator
 
-This is a sample plugin for Obsidian (https://obsidian.md).
+PDF Translator is an Obsidian community plugin for reading and translating academic PDF papers with precise source-to-translation alignment.
 
-This project uses TypeScript to provide type checking and documentation.
-The repo depends on the latest plugin API (obsidian.d.ts) in TypeScript Definition format, which contains TSDoc comments describing what it does.
+It provides a continuous PDF reader, structured page translation, synchronized source highlighting, mathematical typesetting, paper summaries, and paper-aware conversations in one workspace.
 
-This sample plugin demonstrates some of the basic functionality the plugin API can do.
+## Model requirement
 
-- Adds a ribbon icon, which shows a Notice when clicked.
-- Adds a command "Open modal (simple)" which opens a Modal.
-- Adds a plugin setting tab to the settings page.
-- Registers a global click event and outputs a Notice on click.
-- Registers a global interval which logs 'setInterval' to the console.
+> [!IMPORTANT]
+> Configure an OpenAI-compatible model with **vision/image input support**. Page translation sends both structured PDF text and a rendered image of the current page. A text-only model cannot reliably reconstruct equations, symbols, figures, or page layout and is not supported for high-quality translation.
 
-## First time developing plugins?
+The configured API should:
 
-Quick starting guide for new plugin devs:
+- Accept OpenAI-compatible `POST /chat/completions` requests.
+- Accept image content through `image_url` message parts.
+- Support sufficiently long context for complete PDF pages and paper summaries.
+- Support streaming responses for page translation and conversations.
+- Produce reliable structured output and LaTeX.
 
-- Check if [someone already developed a plugin for what you want](https://obsidian.md/plugins)! There might be an existing plugin similar enough that you can partner up with.
-- Make a copy of this repo as a template with the "Use this template" button (login to GitHub if you don't see it).
-- Clone your repo to a local development folder. For convenience, you can place this folder in your `.obsidian/plugins/your-plugin-name` folder.
-- Install NodeJS, then run `npm i` in the command line under your repo folder.
-- Run `npm run dev` to compile your plugin from `src/main.ts` to `main.js`.
-- Make changes to `src/main.ts` (or create new `.ts` files). Those changes should be automatically compiled into `main.js`.
-- Reload Obsidian to load the new version of your plugin.
-- Enable plugin in settings window.
-- For updates to the Obsidian API run `npm update` in the command line under your repo folder.
+## Features
 
-## Releasing new releases
+### Structured page translation
 
-- Update your `manifest.json` with your new version number, such as `1.0.1`, and the minimum Obsidian version required for your latest release.
-- Update your `versions.json` file with `"new-plugin-version": "minimum-obsidian-version"` so older versions of Obsidian can download an older version of your plugin that's compatible.
-- Create new GitHub release using your new version number as the "Tag version". Use the exact version number, don't include a prefix `v`. See here for an example: https://github.com/obsidianmd/obsidian-sample-plugin/releases
-- Upload the files `manifest.json`, `main.js`, `styles.css` as binary attachments. Note: The manifest.json file must be in two places, first the root path of your repository and also in the release.
-- Publish the release.
+- Translates complete PDF pages instead of isolated sentences.
+- Preserves headings, paragraphs, lists, inline formulas, and display equations.
+- Uses the rendered page image as the visual authority for equations and layout.
+- Maintains source block and segment mappings throughout translation.
+- Streams translated blocks into the interface as the model responds.
+- Renders mathematical expressions with MathJax.
 
-> You can simplify the version bump process by running `npm version patch`, `npm version minor` or `npm version major` after updating `minAppVersion` manually in `manifest.json`.
-> The command will bump version in `manifest.json` and `package.json`, and add the entry for the new version to `versions.json`
+### Precise source alignment
 
-## Adding your plugin to the community plugin list
+- Hover over source text to highlight the corresponding translation.
+- Hover over translated text to highlight the corresponding source region.
+- Supports translated blocks that combine PDF text fragments belonging to one visual paragraph or equation.
 
-- Check the [plugin guidelines](https://docs.obsidian.md/Plugins/Releasing/Plugin+guidelines).
-- Publish an initial version.
-- Make sure you have a `README.md` file in the root of your repo.
-- Make a pull request at https://github.com/obsidianmd/obsidian-releases to add your plugin.
+### Flexible reading workspace
 
-## How to use
+- Document outline, PDF reader, translation, and AI assistant panels.
+- Collapsible and resizable Outline and AI assistant panels.
+- Toggle between per-page PDF/translation columns and an independent docked translation panel.
+- The docked translation panel follows the most visible PDF page while keeping its own scroll position.
+- PDF zoom from 60% to 300% with higher-resolution canvas rendering.
+- `Ctrl` + mouse wheel zoom keeps the content under the pointer anchored.
 
-- Clone this repo.
-- Make sure your NodeJS is at least v18 (`node --version`).
-- `npm i` to install dependencies.
-- `npm run dev` to start compilation in watch mode.
+### Automatic translation controls
 
-## Manually installing the plugin
+- Automatic translation is **OFF by default**.
+- When enabled, translation starts only after a page is sufficiently visible and scrolling has stopped.
+- Quickly scrolling across pages does not submit every intermediate page.
+- PDF rendering remains independent from model requests, so nearby pages can render while automatic translation is off.
 
-- Copy over `main.js`, `styles.css`, `manifest.json` to your vault `VaultFolder/.obsidian/plugins/your-plugin-id/`.
+### Paper assistant
 
-## Improve code quality with eslint
+- Generates key terms, a three-line summary, and a detailed summary in the translation language.
+- Summary generation is disabled while automatic translation is off unless a cached summary already exists.
+- Provides paper-aware conversations with streaming responses.
+- Renders LaTeX in assistant answers after streaming completes.
 
-- [ESLint](https://eslint.org/) is a tool that analyzes your code to quickly find problems. You can run ESLint against your plugin to find common bugs and ways to improve your code.
-- This project already has eslint preconfigured, you can invoke a check by running`npm run lint`
-- Together with a custom eslint [plugin](https://github.com/obsidianmd/eslint-plugin) for Obsidan specific code guidelines.
-- A GitHub action is preconfigured to automatically lint every commit on all branches.
+### Persistent cache
 
-## Funding URL
+- Stores completed page translations and paper summaries in the plugin directory.
+- Reopening a translated PDF reuses cached pages whether automatic translation is on or off.
+- Cached summaries can be displayed without another model request.
+- Cache validity includes the PDF path, file size, modification time, and cache schema version.
+- Modifying the PDF automatically invalidates stale cached results.
+- The page refresh button explicitly retranslates that page and replaces its cache entry.
 
-You can include funding URLs where people who use your plugin can financially support it.
+## Installation
 
-The simple way is to set the `fundingUrl` field to your link in your `manifest.json` file:
+### Community plugins
 
-```json
-{
-	"fundingUrl": "https://buymeacoffee.com"
-}
+After the plugin is accepted into the Obsidian community directory:
+
+1. Open **Settings → Community plugins**.
+2. Select **Browse** and search for **PDF Translator**.
+3. Select **Install**, then **Enable**.
+
+### Manual installation
+
+1. Download `main.js`, `manifest.json`, and `styles.css` from a GitHub release.
+2. Create this directory inside your vault:
+
+   ```text
+   <Vault>/.obsidian/plugins/paper-pdf-translator/
+   ```
+
+3. Place the three release files directly in that directory.
+4. Reload Obsidian.
+5. Enable **PDF Translator** under **Settings → Community plugins**.
+
+## Configuration
+
+Open **Settings → PDF Translator** and configure:
+
+- **API base URL**: the OpenAI-compatible API endpoint, without `/chat/completions` unless the provider requires the complete path.
+- **Model ID**: the exact identifier of a vision-capable model provided by the API service.
+- **API key secret**: a secret stored through Obsidian's SecretStorage interface.
+- **Translation font size**: the font size used by page translations.
+
+API keys are not stored in plugin settings, cache files, or release artifacts.
+
+## Usage
+
+1. Open a PDF in Obsidian.
+2. Run **Open translation view** from the command palette, use the PDF context menu, or select the ribbon icon.
+3. Keep automatic translation off for manual control, or select **OFF** in a page toolbar to switch it on.
+4. Use the refresh icon on a page to translate or explicitly retranslate that page.
+5. Use the three-column toolbar icon to move the current page translation into an independent docked panel.
+
+## Data and privacy
+
+PDF Translator does not include telemetry or analytics.
+
+Model requests are sent only to the API endpoint configured by the user. Depending on the action, requests may contain:
+
+- The paper title and abstract.
+- Extracted text from the current and previous PDF pages.
+- A rendered image of the current PDF page.
+- Extracted paper text used to generate summaries or answer questions.
+- Conversation history entered in the assistant panel.
+
+Review the privacy and retention policy of your selected API provider before translating sensitive papers. Cache files remain inside the vault's plugin directory and are not transmitted by the plugin.
+
+## Development
+
+Requirements:
+
+- Node.js 18 or newer.
+- npm.
+
+Install dependencies and run a development build:
+
+```bash
+npm install
+npm run dev
 ```
 
-If you have multiple URLs, you can also do:
+Create a production build and run lint checks:
 
-```json
-{
-	"fundingUrl": {
-		"Buy Me a Coffee": "https://buymeacoffee.com",
-		"GitHub Sponsor": "https://github.com/sponsors",
-		"Patreon": "https://www.patreon.com/"
-	}
-}
+```bash
+npm run build
+npm run lint
 ```
 
-## API Documentation
+The required release files are `main.js`, `manifest.json`, and `styles.css`.
 
-See https://docs.obsidian.md
+## License
+
+This project is distributed under the 0BSD license. See [LICENSE](LICENSE).

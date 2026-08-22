@@ -1,5 +1,5 @@
 {
-	"name": "pdf-translator",
+	"name": "paper-pdf-translator",
 	"version": "1.0.0",
 	"description": "Read and translate academic PDFs with precise source alignment.",
 	"main": "main.js",

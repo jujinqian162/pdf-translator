@@ -5,6 +5,10 @@ import {
 } from './pdf-translator-view';
 import { getRuntimeConfig } from './runtime-config';
 import {
+	PdfTranslationCache,
+	TranslationCacheStore,
+} from './translation-cache';
+import {
 	DEFAULT_SETTINGS,
 	PdfTranslatorSettings,
 	PdfTranslatorSettingTab,
@@ -12,15 +16,21 @@ import {
 
 export default class PdfTranslatorPlugin extends Plugin {
 	settings!: PdfTranslatorSettings;
+	private translationCacheStore!: TranslationCacheStore;
 
 	async onload(): Promise<void> {
 		await this.loadSettings();
+		const pluginDirectory = this.manifest.dir ??
+			`${this.app.vault.configDir}/plugins/${this.manifest.id}`;
+		this.translationCacheStore = new TranslationCacheStore(this.app, pluginDirectory);
 		this.addSettingTab(new PdfTranslatorSettingTab(this.app, this));
 		this.registerView(
 			PDF_TRANSLATOR_VIEW_TYPE,
 			(leaf) => new PdfTranslatorView(
 				leaf,
 				() => getRuntimeConfig(this.app, this.settings),
+				() => this.settings.translationFontSize,
+				(file): Promise<PdfTranslationCache> => this.translationCacheStore.open(file),
 			),
 		);
 
@@ -67,14 +77,20 @@ export default class PdfTranslatorPlugin extends Plugin {
 
 	async saveSettings(): Promise<void> {
 		await this.saveData(this.settings);
+		for (const leaf of this.app.workspace.getLeavesOfType(PDF_TRANSLATOR_VIEW_TYPE)) {
+			if (leaf.view instanceof PdfTranslatorView) {
+				leaf.view.applySettings();
+			}
+		}
 	}
 
 	private async loadSettings(): Promise<void> {
-		this.settings = Object.assign(
-			{},
-			DEFAULT_SETTINGS,
-			(await this.loadData()) as Partial<PdfTranslatorSettings>,
-		);
+		const stored = (await this.loadData()) as Partial<PdfTranslatorSettings>;
+		this.settings = Object.assign({}, DEFAULT_SETTINGS, stored);
+		const fontSize = Number(this.settings.translationFontSize);
+		this.settings.translationFontSize = [14, 16, 18, 20, 22, 24].includes(fontSize)
+			? fontSize
+			: DEFAULT_SETTINGS.translationFontSize;
 	}
 
 	private async openTranslator(file: TFile): Promise<void> {

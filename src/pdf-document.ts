@@ -106,10 +106,13 @@ export async function parsePdf(document: PdfDocument): Promise<ParsedPage[]> {
 export async function renderPdfPage(
 	page: PdfPage,
 	canvas: HTMLCanvasElement,
-): Promise<void> {
+	displayWidth: number,
+): Promise<number> {
 	const ownerWindow = canvas.ownerDocument.defaultView;
 	const pixelRatio = Math.min(ownerWindow?.devicePixelRatio ?? 1, 2);
-	const viewport = page.getViewport({ scale: 1.4 * pixelRatio });
+	const baseViewport = page.getViewport({ scale: 1 });
+	const displayScale = Math.max(1.4, displayWidth / baseViewport.width);
+	const viewport = page.getViewport({ scale: displayScale * pixelRatio });
 	const context = canvas.getContext('2d');
 	if (!context) {
 		throw new Error('Unable to create the PDF canvas.');
@@ -118,6 +121,7 @@ export async function renderPdfPage(
 	canvas.width = Math.ceil(viewport.width);
 	canvas.height = Math.ceil(viewport.height);
 	await page.render({ canvasContext: context, viewport }).promise;
+	return canvas.width;
 }
 
 async function parsePage(page: PdfPage, pageNumber: number): Promise<ParsedPage> {

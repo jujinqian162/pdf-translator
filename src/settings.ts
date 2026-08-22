@@ -1,5 +1,6 @@
 import {
 	App,
+	DropdownComponent,
 	PluginSettingTab,
 	SecretComponent,
 	Setting,
@@ -10,12 +11,14 @@ export interface PdfTranslatorSettings {
 	apiBaseUrl: string;
 	modelId: string;
 	apiKeySecretId: string;
+	translationFontSize: number;
 }
 
 export const DEFAULT_SETTINGS: PdfTranslatorSettings = {
 	apiBaseUrl: '',
 	modelId: '',
 	apiKeySecretId: '',
+	translationFontSize: 16,
 };
 
 export class PdfTranslatorSettingTab extends PluginSettingTab {
@@ -44,6 +47,22 @@ export class PdfTranslatorSettingTab extends PluginSettingTab {
 					type: 'text',
 					key: 'modelId',
 					placeholder: 'Model identifier',
+				},
+			},
+			{
+				name: 'Translation font size',
+				desc: 'Font size used in translated page content.',
+				render: (setting: Setting) => {
+					const dropdown = new DropdownComponent(setting.controlEl);
+					for (const size of [14, 16, 18, 20, 22, 24]) {
+						dropdown.addOption(String(size), `${size} px`);
+					}
+					dropdown
+						.setValue(String(this.plugin.settings.translationFontSize))
+						.onChange(async (value) => {
+							this.plugin.settings.translationFontSize = Number(value);
+							await this.plugin.saveSettings();
+						});
 				},
 			},
 			{
@@ -89,6 +108,21 @@ export class PdfTranslatorSettingTab extends PluginSettingTab {
 					.setValue(this.plugin.settings.modelId)
 					.onChange(async (value) => {
 						this.plugin.settings.modelId = value.trim();
+						await this.plugin.saveSettings();
+					});
+			});
+
+		new Setting(containerEl)
+			.setName('Translation font size')
+			.setDesc('Font size used in translated page content.')
+			.addDropdown((dropdown) => {
+				for (const size of [14, 16, 18, 20, 22, 24]) {
+					dropdown.addOption(String(size), `${size} px`);
+				}
+				dropdown
+					.setValue(String(this.plugin.settings.translationFontSize))
+					.onChange(async (value) => {
+						this.plugin.settings.translationFontSize = Number(value);
 						await this.plugin.saveSettings();
 					});
 			});

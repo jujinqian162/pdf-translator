@@ -9,6 +9,13 @@ import {
 	WorkspaceLeaf,
 } from 'obsidian';
 import {
+	ChatMessage,
+	chatWithPaper,
+	generatePaperSummary,
+	PaperAssistantContext,
+	PaperSummary,
+} from './assistant-client';
+import {
 	openPdf,
 	parsePdf,
 	PdfDocument,
@@ -16,6 +23,7 @@ import {
 	renderPdfPage,
 } from './pdf-document';
 import { RuntimeConfig } from './runtime-config';
+import { PdfTranslationCache } from './translation-cache';
 import {
 	PageTranslationContext,
 	translatePage,
@@ -30,7 +38,15 @@ import {
 
 export const PDF_TRANSLATOR_VIEW_TYPE = 'pdf-translator-view';
 
-type PageTranslationState = 'idle' | 'loading' | 'complete' | 'error';
+const MIN_ZOOM = 0.6;
+const MAX_ZOOM = 3;
+const MIN_OUTLINE_WIDTH = 180;
+const MAX_OUTLINE_WIDTH = 520;
+const MIN_ASSISTANT_WIDTH = 260;
+const MAX_ASSISTANT_WIDTH = 680;
+const MIN_DOCUMENT_WIDTH = 640;
+
+type PageTranslationState = 'idle' | 'cached' | 'loading' | 'complete' | 'error';
 
 interface TranslationPageElements {
 	bodyEl: HTMLElement;
@@ -38,6 +54,8 @@ interface TranslationPageElements {
 	canvas: HTMLCanvasElement;
 	page: ParsedPage;
 	pageEl: HTMLElement;
+	sourceSurface: HTMLElement;
+	translationColumn: HTMLElement;
 }
 
 interface DocumentTranslationContext {
@@ -47,6 +65,9 @@ interface DocumentTranslationContext {
 
 export class PdfTranslatorView extends FileView {
 	private readonly getRuntimeConfig: () => RuntimeConfig;
+	private readonly getTranslationFontSize: () => number;
+	private readonly openTranslationCache: (file: TFile) => Promise<PdfTranslationCache>;
+	private translationCache: PdfTranslationCache | null = null;
 	private pdfDocument: PdfDocument | null = null;
 	private loadingTask: PdfLoadingTask | null = null;
 	private pages: ParsedPage[] = [];
@@ -55,25 +76,55 @@ export class PdfTranslatorView extends FileView {
 	private pageStates = new Map<number, PageTranslationState>();
 	private pageRequestGenerations = new Map<number, number>();
 	private pageRenderPromises = new Map<number, Promise<void>>();
+	private renderedCanvasWidths = new Map<number, number>();
 	private pageAbortControllers = new Map<number, AbortController>();
 	private segmentElements = new Map<string, Set<HTMLElement>>();
 	private outlineItems = new Map<number, HTMLElement[]>();
 	private activeSegmentIds = new Set<string>();
-	private statusEl: HTMLElement | null = null;
 	private zoomLabelEl: HTMLElement | null = null;
 	private scrollRoot: HTMLElement | null = null;
 	private scrollWindow: Window | null = null;
 	private scrollHandler: (() => void) | null = null;
 	private scrollEndHandler: (() => void) | null = null;
+	private wheelHandler: ((event: WheelEvent) => void) | null = null;
 	private visibilityTimer: number | null = null;
+	private assistantAbortController: AbortController | null = null;
+	private chatAbortController: AbortController | null = null;
+	private assistantSummary: PaperSummary | null = null;
+	private chatHistory: ChatMessage[] = [];
+	private assistantGeneration = 0;
+	private assistantTermsEl: HTMLElement | null = null;
+	private assistantThreeLineEl: HTMLElement | null = null;
+	private assistantSummaryEl: HTMLElement | null = null;
+	private conversationEl: HTMLElement | null = null;
+	private chatInputEl: HTMLTextAreaElement | null = null;
+	private chatSendEl: HTMLButtonElement | null = null;
+	private autoTranslateEnabled = false;
+	private autoToggleButtons = new Set<HTMLButtonElement>();
+	private translationDockToggleButton: HTMLButtonElement | null = null;
+	private translationDockEl: HTMLElement | null = null;
+	private activePageNumber = 0;
+	private dockedPageNumber = 0;
+	private translationDocked = false;
+	private outlineWidth = 236;
+	private assistantWidth = 320;
+	private panelResizeCleanup: (() => void) | null = null;
+	private leafContentEl: HTMLElement | null = null;
 	private loadGeneration = 0;
 	private zoom = 1;
 	private outlineCollapsed = false;
 	private assistantCollapsed = false;
 
-	constructor(leaf: WorkspaceLeaf, getRuntimeConfig: () => RuntimeConfig) {
+	constructor(
+		leaf: WorkspaceLeaf,
+		getRuntimeConfig: () => RuntimeConfig,
+		getTranslationFontSize: () => number,
+		openTranslationCache: (file: TFile) => Promise<PdfTranslationCache>,
+	) {
 		super(leaf);
 		this.getRuntimeConfig = getRuntimeConfig;
+		this.getTranslationFontSize = getTranslationFontSize;
+		this.openTranslationCache = openTranslationCache;
 		this.navigation = true;
 	}
 
@@ -97,9 +148,12 @@ export class PdfTranslatorView extends FileView {
 		const generation = ++this.loadGeneration;
 		await this.disposePdf();
 		this.resetView(file);
+		const cachePromise = this.openTranslationCache(file).catch((error: unknown) => {
+			new Notice(`Translation cache unavailable: ${getErrorMessage(error)}`);
+			return null;
+		});
 
 		try {
-			this.setStatus('Reading PDF...', 'working');
 			const binary = await this.app.vault.readBinary(file);
 			const { document, loadingTask } = await openPdf(binary);
 			if (generation !== this.loadGeneration) {
@@ -109,18 +163,29 @@ export class PdfTranslatorView extends FileView {
 
 			this.pdfDocument = document;
 			this.loadingTask = loadingTask;
-			this.setStatus(`Extracting ${document.numPages} pages...`, 'working');
 			this.pages = await parsePdf(document);
 			if (generation !== this.loadGeneration) {
 				return;
 			}
 
 			this.documentContext = extractDocumentContext(this.pages);
+			this.translationCache = await cachePromise;
+			if (generation !== this.loadGeneration) {
+				return;
+			}
+			this.assistantSummary = this.translationCache?.getSummary() ?? null;
 			this.renderOutline(this.pages);
 			this.renderAssistantPanel();
+			if (this.assistantSummary) {
+				this.renderAssistantSummary(this.assistantSummary);
+			} else {
+				this.renderAssistantIdle();
+			}
 			const documentEl = this.renderPageShells(this.pages);
-			this.setStatus('Ready', 'complete');
 			this.observeVisiblePages(documentEl, generation);
+			if (this.autoTranslateEnabled && !this.assistantSummary) {
+				void this.loadAssistantSummary(generation);
+			}
 		} catch (error) {
 			if (generation === this.loadGeneration) {
 				this.renderFatalError(error);
@@ -130,32 +195,85 @@ export class PdfTranslatorView extends FileView {
 
 	async onUnloadFile(_file: TFile): Promise<void> {
 		this.loadGeneration += 1;
+		this.assistantGeneration += 1;
+		this.panelResizeCleanup?.();
+		this.panelResizeCleanup = null;
+		this.leafContentEl?.removeClass('pdf-translator-leaf-content');
+		this.leafContentEl = null;
 		this.disconnectVisibilityTracking();
 		this.abortPageRequests();
+		this.abortAssistantRequests();
 		await this.disposePdf();
 		this.pages = [];
+		this.translationCache = null;
 		this.translationPages.clear();
 		this.pageStates.clear();
 		this.pageRequestGenerations.clear();
 		this.pageRenderPromises.clear();
+		this.renderedCanvasWidths.clear();
 		this.segmentElements.clear();
 		this.outlineItems.clear();
+		this.autoToggleButtons.clear();
+		this.translationDockToggleButton = null;
+		this.translationDockEl = null;
+		this.activePageNumber = 0;
+		this.dockedPageNumber = 0;
+	}
+
+	protected async onClose(): Promise<void> {
+		this.panelResizeCleanup?.();
+		this.panelResizeCleanup = null;
+		this.leafContentEl?.removeClass('pdf-translator-leaf-content');
+		this.leafContentEl = null;
+		await super.onClose();
+	}
+
+	applySettings(): void {
+		const fontSize = this.getTranslationFontSize();
+		this.contentEl.style.setProperty(
+			'--pdf-translator-translation-font-size',
+			`${fontSize}px`,
+		);
 	}
 
 	private resetView(file: TFile): void {
 		this.disconnectVisibilityTracking();
 		this.abortPageRequests();
+		this.abortAssistantRequests();
+		this.panelResizeCleanup?.();
+		this.panelResizeCleanup = null;
+		this.leafContentEl?.removeClass('pdf-translator-leaf-content');
+		this.leafContentEl = this.contentEl.parentElement;
+		this.leafContentEl?.addClass('pdf-translator-leaf-content');
 		this.contentEl.empty();
 		this.contentEl.addClass('pdf-translator-view');
+		this.applySettings();
 		this.contentEl.toggleClass('is-outline-collapsed', this.outlineCollapsed);
 		this.contentEl.toggleClass('is-assistant-collapsed', this.assistantCollapsed);
+		this.contentEl.toggleClass('is-translation-docked', this.translationDocked);
+		this.applyPanelWidths();
+		this.translationCache = null;
 		this.translationPages.clear();
 		this.pageStates.clear();
 		this.pageRequestGenerations.clear();
 		this.pageRenderPromises.clear();
+		this.renderedCanvasWidths.clear();
 		this.segmentElements.clear();
 		this.outlineItems.clear();
 		this.activeSegmentIds.clear();
+		this.autoToggleButtons.clear();
+		this.translationDockToggleButton = null;
+		this.translationDockEl = null;
+		this.activePageNumber = 0;
+		this.dockedPageNumber = 0;
+		this.assistantSummary = null;
+		this.chatHistory = [];
+		this.assistantTermsEl = null;
+		this.assistantThreeLineEl = null;
+		this.assistantSummaryEl = null;
+		this.conversationEl = null;
+		this.chatInputEl = null;
+		this.chatSendEl = null;
 		this.documentContext = { title: '', abstract: '' };
 
 		const toolbar = this.contentEl.createDiv({ cls: 'pdf-translator-toolbar' });
@@ -166,10 +284,6 @@ export class PdfTranslatorView extends FileView {
 		});
 		const identity = leftTools.createDiv({ cls: 'pdf-translator-identity' });
 		identity.createDiv({ cls: 'pdf-translator-title', text: file.basename });
-		this.statusEl = identity.createDiv({
-			cls: 'pdf-translator-status',
-			attr: { role: 'status', 'aria-live': 'polite' },
-		});
 
 		const zoomTools = toolbar.createDiv({ cls: 'pdf-translator-zoom-tools' });
 		this.createToolbarButton(zoomTools, 'minus', 'Zoom out', () => {
@@ -187,6 +301,15 @@ export class PdfTranslatorView extends FileView {
 		});
 
 		const rightTools = toolbar.createDiv({ cls: 'pdf-translator-toolbar-group' });
+		this.translationDockToggleButton = this.createToolbarButton(
+			rightTools,
+			'columns-3',
+			'Dock translation panel',
+			() => {
+				this.setTranslationDocked(!this.translationDocked);
+			},
+		);
+		this.updateTranslationDockButton();
 		this.createToolbarButton(rightTools, 'panel-right', 'Toggle AI assistant', () => {
 			this.assistantCollapsed = !this.assistantCollapsed;
 			this.contentEl.toggleClass('is-assistant-collapsed', this.assistantCollapsed);
@@ -197,7 +320,13 @@ export class PdfTranslatorView extends FileView {
 			cls: 'pdf-translator-side-panel pdf-translator-outline-panel',
 			attr: { 'aria-label': 'Document outline' },
 		});
+		this.createPanelResizeHandle(workspace, 'outline');
 		workspace.createDiv({ cls: 'pdf-translator-document' });
+		this.translationDockEl = workspace.createEl('aside', {
+			cls: 'pdf-translator-side-panel pdf-translator-translation-panel',
+			attr: { 'aria-label': 'Translation panel' },
+		});
+		this.createPanelResizeHandle(workspace, 'assistant');
 		workspace.createEl('aside', {
 			cls: 'pdf-translator-side-panel pdf-translator-assistant-panel',
 			attr: { 'aria-label': 'AI summary and chat' },
@@ -223,13 +352,260 @@ export class PdfTranslatorView extends FileView {
 		return button;
 	}
 
+	private setTranslationDocked(docked: boolean, scheduleScan = true): void {
+		if (docked === this.translationDocked) {
+			return;
+		}
+		const root = this.scrollRoot;
+		const anchor = this.translationPages.get(this.activePageNumber)?.pageEl ?? null;
+		const oldRootRect = root?.getBoundingClientRect() ?? null;
+		const oldAnchorRect = anchor?.getBoundingClientRect() ?? null;
+		const anchorX = oldRootRect ? oldRootRect.left + oldRootRect.width / 2 : 0;
+		const anchorY = oldRootRect ? oldRootRect.top + oldRootRect.height / 2 : 0;
+		const relativeX = oldAnchorRect
+			? Math.min(1, Math.max(0, (anchorX - oldAnchorRect.left) / oldAnchorRect.width))
+			: 0.5;
+		const relativeY = oldAnchorRect
+			? Math.min(1, Math.max(0, (anchorY - oldAnchorRect.top) / oldAnchorRect.height))
+			: 0.5;
+
+		this.contentEl.addClass('is-switching-translation-layout');
+		if (!docked) {
+			this.restoreDockedTranslationColumn();
+		}
+		this.translationDocked = docked;
+		this.contentEl.toggleClass('is-translation-docked', docked);
+		this.updateTranslationDockButton();
+		if (docked) {
+			this.updateDockedTranslationPage(this.activePageNumber || 1);
+		}
+		if (root && anchor && oldAnchorRect) {
+			const newRootRect = root.getBoundingClientRect();
+			const newAnchorRect = anchor.getBoundingClientRect();
+			const targetX = newRootRect.left + newRootRect.width / 2;
+			const targetY = newRootRect.top + newRootRect.height / 2;
+			root.scrollLeft += newAnchorRect.left + newAnchorRect.width * relativeX - targetX;
+			root.scrollTop += newAnchorRect.top + newAnchorRect.height * relativeY - targetY;
+		}
+		this.contentEl.removeClass('is-switching-translation-layout');
+		if (scheduleScan) {
+			this.scheduleVisiblePageScan(this.loadGeneration);
+		}
+	}
+
+	private updateTranslationDockButton(): void {
+		const button = this.translationDockToggleButton;
+		if (!button) {
+			return;
+		}
+		button.setAttribute('aria-pressed', String(this.translationDocked));
+		button.setAttribute(
+			'aria-label',
+			this.translationDocked ? 'Return translation beside PDF' : 'Dock translation panel',
+		);
+		button.toggleClass('is-active', this.translationDocked);
+	}
+
+	private updateDockedTranslationPage(pageNumber: number): void {
+		const dock = this.translationDockEl;
+		const next = this.translationPages.get(pageNumber);
+		if (!this.translationDocked || !dock || !next) {
+			return;
+		}
+		if (
+			this.dockedPageNumber === pageNumber &&
+			next.translationColumn.parentElement === dock
+		) {
+			return;
+		}
+		this.restoreDockedTranslationColumn();
+		dock.appendChild(next.translationColumn);
+		dock.setAttribute('aria-label', `Translation for page ${pageNumber}`);
+		this.dockedPageNumber = pageNumber;
+	}
+
+	private restoreDockedTranslationColumn(): void {
+		if (this.dockedPageNumber === 0) {
+			return;
+		}
+		const current = this.translationPages.get(this.dockedPageNumber);
+		if (current && current.translationColumn.parentElement !== current.pageEl) {
+			current.pageEl.appendChild(current.translationColumn);
+		}
+		this.dockedPageNumber = 0;
+	}
+
+	private createPanelResizeHandle(
+		workspace: HTMLElement,
+		side: 'outline' | 'assistant',
+	): void {
+		const label = side === 'outline'
+			? 'Resize outline panel'
+			: 'Resize AI assistant panel';
+		const handle = workspace.createDiv({
+			cls: `pdf-translator-resize-handle is-${side}`,
+			attr: {
+				role: 'separator',
+				tabindex: '0',
+				'aria-label': label,
+				'aria-orientation': 'vertical',
+				'data-tooltip-position': 'top',
+			},
+		});
+		handle.addEventListener('pointerdown', (event) => {
+			this.startPanelResize(event, workspace, handle, side);
+		});
+		handle.addEventListener('keydown', (event) => {
+			if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') {
+				return;
+			}
+			event.preventDefault();
+			const boundaryDelta = event.key === 'ArrowRight' ? 12 : -12;
+			const widthDelta = side === 'outline' ? boundaryDelta : -boundaryDelta;
+			const current = side === 'outline' ? this.outlineWidth : this.assistantWidth;
+			this.setPanelWidth(side, current + widthDelta, workspace.clientWidth);
+			this.updateResizeHandleValue(handle, side);
+		});
+		this.updateResizeHandleValue(handle, side);
+	}
+
+	private startPanelResize(
+		event: PointerEvent,
+		workspace: HTMLElement,
+		handle: HTMLElement,
+		side: 'outline' | 'assistant',
+	): void {
+		if (event.button !== 0) {
+			return;
+		}
+		event.preventDefault();
+		this.panelResizeCleanup?.();
+		const ownerWindow = workspace.ownerDocument.defaultView;
+		if (!ownerWindow) {
+			return;
+		}
+		const startX = event.clientX;
+		const startWidth = side === 'outline' ? this.outlineWidth : this.assistantWidth;
+		this.contentEl.addClass('is-resizing-panels');
+
+		const onPointerMove = (moveEvent: PointerEvent): void => {
+			const boundaryDelta = moveEvent.clientX - startX;
+			const widthDelta = side === 'outline' ? boundaryDelta : -boundaryDelta;
+			this.setPanelWidth(side, startWidth + widthDelta, workspace.clientWidth);
+			this.updateResizeHandleValue(handle, side);
+		};
+		const cleanup = (): void => {
+			ownerWindow.removeEventListener('pointermove', onPointerMove);
+			ownerWindow.removeEventListener('pointerup', cleanup);
+			ownerWindow.removeEventListener('pointercancel', cleanup);
+			this.contentEl.removeClass('is-resizing-panels');
+			if (this.panelResizeCleanup === cleanup) {
+				this.panelResizeCleanup = null;
+			}
+			this.scheduleVisiblePageScan(this.loadGeneration);
+		};
+		ownerWindow.addEventListener('pointermove', onPointerMove);
+		ownerWindow.addEventListener('pointerup', cleanup);
+		ownerWindow.addEventListener('pointercancel', cleanup);
+		this.panelResizeCleanup = cleanup;
+	}
+
+	private setPanelWidth(
+		side: 'outline' | 'assistant',
+		value: number,
+		workspaceWidth: number,
+	): void {
+		const otherWidth = side === 'outline'
+			? (this.assistantCollapsed ? 0 : this.assistantWidth)
+			: (this.outlineCollapsed ? 0 : this.outlineWidth);
+		const translationWidth = this.translationDocked ? 400 : 0;
+		const available = workspaceWidth - otherWidth - translationWidth -
+			MIN_DOCUMENT_WIDTH - 12;
+		const minimum = side === 'outline' ? MIN_OUTLINE_WIDTH : MIN_ASSISTANT_WIDTH;
+		const configuredMaximum = side === 'outline'
+			? MAX_OUTLINE_WIDTH
+			: MAX_ASSISTANT_WIDTH;
+		const maximum = Math.max(minimum, Math.min(configuredMaximum, available));
+		const next = Math.round(Math.min(maximum, Math.max(minimum, value)));
+		if (side === 'outline') {
+			this.outlineWidth = next;
+		} else {
+			this.assistantWidth = next;
+		}
+		this.applyPanelWidths();
+	}
+
+	private applyPanelWidths(): void {
+		this.contentEl.style.setProperty('--pdf-translator-outline-width', `${this.outlineWidth}px`);
+		this.contentEl.style.setProperty('--pdf-translator-assistant-width', `${this.assistantWidth}px`);
+	}
+
+	private updateResizeHandleValue(
+		handle: HTMLElement,
+		side: 'outline' | 'assistant',
+	): void {
+		const width = side === 'outline' ? this.outlineWidth : this.assistantWidth;
+		handle.setAttribute('aria-valuenow', String(width));
+		handle.setAttribute('aria-valuemin', String(
+			side === 'outline' ? MIN_OUTLINE_WIDTH : MIN_ASSISTANT_WIDTH,
+		));
+		handle.setAttribute('aria-valuemax', String(
+			side === 'outline' ? MAX_OUTLINE_WIDTH : MAX_ASSISTANT_WIDTH,
+		));
+	}
+
 	private setZoom(value: number): void {
-		this.zoom = Math.min(1.6, Math.max(0.6, Math.round(value * 10) / 10));
+		this.zoom = Math.min(
+			MAX_ZOOM,
+			Math.max(MIN_ZOOM, Math.round(value * 10) / 10),
+		);
 		this.zoomLabelEl?.setText(`${Math.round(this.zoom * 100)}%`);
 		for (const { pageEl } of this.translationPages.values()) {
 			pageEl.style.width = `${this.zoom * 100}%`;
 		}
 		this.scheduleVisiblePageScan(this.loadGeneration);
+	}
+
+	private setZoomAtPoint(value: number, clientX: number, clientY: number): void {
+		const root = this.scrollRoot;
+		if (!root) {
+			this.setZoom(value);
+			return;
+		}
+		let anchor: HTMLElement | null = null;
+		let nearestDistance = Number.POSITIVE_INFINITY;
+		for (const { pageEl } of this.translationPages.values()) {
+			const rect = pageEl.getBoundingClientRect();
+			const distance = clientY < rect.top
+				? rect.top - clientY
+				: clientY > rect.bottom
+					? clientY - rect.bottom
+					: 0;
+			if (distance < nearestDistance) {
+				anchor = pageEl;
+				nearestDistance = distance;
+			}
+			if (distance === 0) {
+				break;
+			}
+		}
+		if (!anchor) {
+			this.setZoom(value);
+			return;
+		}
+
+		const oldZoom = this.zoom;
+		const oldRect = anchor.getBoundingClientRect();
+		const relativeX = Math.min(1, Math.max(0, (clientX - oldRect.left) / oldRect.width));
+		const relativeY = Math.min(1, Math.max(0, (clientY - oldRect.top) / oldRect.height));
+		this.setZoom(value);
+		if (this.zoom === oldZoom) {
+			return;
+		}
+
+		const newRect = anchor.getBoundingClientRect();
+		root.scrollLeft += newRect.left + newRect.width * relativeX - clientX;
+		root.scrollTop += newRect.top + newRect.height * relativeY - clientY;
 	}
 
 	private renderOutline(pages: ParsedPage[]): void {
@@ -299,58 +675,301 @@ export class PdfTranslatorView extends FileView {
 		});
 
 		const content = panel.createDiv({ cls: 'pdf-translator-assistant-content' });
-		const terms = getTitleTerms(this.documentContext.title);
 		this.createAssistantSection(content, 'Key terms', (body) => {
-			const termList = body.createDiv({ cls: 'pdf-translator-term-list' });
-			for (const term of terms) {
-				termList.createSpan({ cls: 'pdf-translator-term', text: term });
-			}
+			this.assistantTermsEl = body;
+			this.renderAssistantIdleState(body);
 		});
-		const sentences = splitSummarySentences(this.documentContext.abstract);
 		this.createAssistantSection(content, 'Three-line summary', (body) => {
-			const list = body.createEl('ol');
-			for (const sentence of sentences.slice(0, 3)) {
-				list.createEl('li', { text: sentence });
-			}
+			this.assistantThreeLineEl = body;
+			this.renderAssistantIdleState(body);
 		});
 		this.createAssistantSection(content, 'Summary', (body) => {
-			if (this.documentContext.title) {
-				body.createEl('h3', { text: this.documentContext.title });
-			}
-			for (const paragraph of this.documentContext.abstract.split(/\n{2,}/u)) {
-				if (paragraph.trim()) {
-					body.createEl('p', { text: paragraph.trim() });
-				}
-			}
-		});
+			this.assistantSummaryEl = body;
+			this.renderAssistantIdleState(body);
+		}, true);
+		this.createAssistantSection(content, 'Conversation', (body) => {
+			this.conversationEl = body.createDiv({
+				cls: 'pdf-translator-conversation',
+				attr: { 'aria-live': 'polite' },
+			});
+			this.conversationEl.createDiv({
+				cls: 'pdf-translator-conversation-empty',
+				text: '还没有对话',
+			});
+		}, true);
 
 		const composer = panel.createDiv({ cls: 'pdf-translator-chat-composer' });
-		composer.createEl('textarea', {
+		this.chatInputEl = composer.createEl('textarea', {
 			attr: {
-				placeholder: 'Ask about this paper',
-				'aria-label': 'Ask about this paper',
-				disabled: 'true',
+				placeholder: '询问这篇论文',
+				'aria-label': '询问这篇论文',
 			},
 		});
-		const send = composer.createEl('button', {
+		this.chatSendEl = composer.createEl('button', {
 			cls: 'clickable-icon pdf-translator-chat-send',
-			attr: { type: 'button', 'aria-label': 'Send message', disabled: 'true' },
+			attr: { type: 'button', 'aria-label': '发送消息' },
 		});
-		setIcon(send, 'arrow-up');
+		setIcon(this.chatSendEl, 'arrow-up');
+		this.chatSendEl.addEventListener('click', () => {
+			void this.sendChatMessage();
+		});
+		this.chatInputEl.addEventListener('keydown', (event) => {
+			if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+				event.preventDefault();
+				void this.sendChatMessage();
+			}
+		});
 	}
 
 	private createAssistantSection(
 		container: HTMLElement,
 		title: string,
 		render: (body: HTMLElement) => void,
+		open = false,
 	): void {
 		const section = container.createEl('details', {
 			cls: 'pdf-translator-assistant-section',
-			attr: title === 'Summary' ? { open: '' } : undefined,
+			attr: open ? { open: '' } : undefined,
 		});
 		section.createEl('summary', { text: title });
 		const body = section.createDiv({ cls: 'pdf-translator-assistant-section-body' });
 		render(body);
+	}
+
+	private renderAssistantIdle(): void {
+		for (const element of [
+			this.assistantTermsEl,
+			this.assistantThreeLineEl,
+			this.assistantSummaryEl,
+		]) {
+			if (element) {
+				this.renderAssistantIdleState(element);
+			}
+		}
+	}
+
+	private renderAssistantIdleState(container: HTMLElement): void {
+		container.empty();
+		container.createDiv({
+			cls: 'pdf-translator-assistant-state',
+			text: '未生成',
+		});
+	}
+
+	private renderAssistantLoading(container: HTMLElement): void {
+		container.empty();
+		container.createDiv({
+			cls: 'pdf-translator-assistant-state',
+			text: '正在生成...',
+		});
+	}
+
+	private async loadAssistantSummary(loadGeneration: number): Promise<void> {
+		if (!this.autoTranslateEnabled || this.assistantSummary) {
+			return;
+		}
+		const requestWindow = this.contentEl.ownerDocument.defaultView;
+		if (!requestWindow) {
+			return;
+		}
+		const generation = ++this.assistantGeneration;
+		this.assistantAbortController?.abort();
+		const controller = new AbortController();
+		this.assistantAbortController = controller;
+		for (const element of [
+			this.assistantTermsEl,
+			this.assistantThreeLineEl,
+			this.assistantSummaryEl,
+		]) {
+			if (element) {
+				this.renderAssistantLoading(element);
+			}
+		}
+
+		try {
+			const summary = await generatePaperSummary(
+				this.getRuntimeConfig(),
+				this.getAssistantContext(),
+				{ requestWindow, signal: controller.signal },
+			);
+			if (
+				loadGeneration !== this.loadGeneration ||
+				generation !== this.assistantGeneration
+			) {
+				return;
+			}
+			await this.persistSummary(summary);
+			if (
+				loadGeneration !== this.loadGeneration ||
+				generation !== this.assistantGeneration
+			) {
+				return;
+			}
+			this.assistantSummary = summary;
+			this.renderAssistantSummary(summary);
+		} catch (error) {
+			if (
+				controller.signal.aborted ||
+				loadGeneration !== this.loadGeneration ||
+				generation !== this.assistantGeneration
+			) {
+				return;
+			}
+			this.renderAssistantSummaryError(error);
+		} finally {
+			if (this.assistantAbortController === controller) {
+				this.assistantAbortController = null;
+			}
+		}
+	}
+
+	private async persistSummary(summary: PaperSummary): Promise<void> {
+		try {
+			await this.translationCache?.setSummary(summary);
+		} catch (error) {
+			new Notice(`Could not cache paper summary: ${getErrorMessage(error)}`);
+		}
+	}
+
+	private renderAssistantSummary(summary: PaperSummary): void {
+		if (this.assistantTermsEl) {
+			this.assistantTermsEl.empty();
+			const list = this.assistantTermsEl.createDiv({
+				cls: 'pdf-translator-term-list',
+			});
+			for (const term of summary.keyTerms) {
+				list.createSpan({ cls: 'pdf-translator-term', text: term });
+			}
+		}
+		if (this.assistantThreeLineEl) {
+			this.assistantThreeLineEl.empty();
+			const list = this.assistantThreeLineEl.createEl('ol');
+			for (const line of summary.threeLineSummary) {
+				list.createEl('li', { text: line });
+			}
+		}
+		if (this.assistantSummaryEl) {
+			this.assistantSummaryEl.empty();
+			for (const paragraph of summary.summary.split(/\n{2,}/u)) {
+				if (paragraph.trim()) {
+					this.assistantSummaryEl.createEl('p', { text: paragraph.trim() });
+				}
+			}
+		}
+	}
+
+	private renderAssistantSummaryError(error: unknown): void {
+		const message = getErrorMessage(error);
+		for (const element of [
+			this.assistantTermsEl,
+			this.assistantThreeLineEl,
+			this.assistantSummaryEl,
+		]) {
+			if (!element) {
+				continue;
+			}
+			element.empty();
+			element.createDiv({
+				cls: 'pdf-translator-assistant-state is-error',
+				text: message,
+			});
+		}
+		this.assistantSummaryEl?.createEl('button', {
+			cls: 'mod-cta pdf-translator-assistant-retry',
+			text: '重试',
+			attr: { type: 'button' },
+		}).addEventListener('click', () => {
+			void this.loadAssistantSummary(this.loadGeneration);
+		});
+	}
+
+	private async sendChatMessage(): Promise<void> {
+		const input = this.chatInputEl;
+		const send = this.chatSendEl;
+		const requestWindow = this.contentEl.ownerDocument.defaultView;
+		if (!input || !send || !requestWindow || this.chatAbortController) {
+			return;
+		}
+		const question = input.value.trim();
+		if (!question) {
+			return;
+		}
+		input.value = '';
+		this.appendChatMessage('user', question);
+		this.chatHistory.push({ role: 'user', content: question });
+		const answerEl = this.appendChatMessage('assistant', '');
+		answerEl.addClass('is-streaming');
+		input.disabled = true;
+		send.disabled = true;
+		send.addClass('is-loading');
+		const controller = new AbortController();
+		this.chatAbortController = controller;
+		let answer = '';
+
+		try {
+			answer = await chatWithPaper(
+				this.getRuntimeConfig(),
+				this.getAssistantContext(),
+				this.assistantSummary,
+				this.chatHistory,
+				{
+					requestWindow,
+					signal: controller.signal,
+					onDelta: (delta) => {
+						answer += delta;
+						answerEl.setText(answer);
+						answerEl.scrollIntoView({ block: 'nearest' });
+					},
+				},
+			);
+			await this.renderChatAnswer(answerEl, answer);
+			this.chatHistory.push({ role: 'assistant', content: answer });
+		} catch (error) {
+			if (!controller.signal.aborted) {
+				answerEl.setText(getErrorMessage(error));
+				answerEl.addClass('is-error');
+			}
+		} finally {
+			answerEl.removeClass('is-streaming');
+			if (this.chatAbortController === controller) {
+				this.chatAbortController = null;
+			}
+			input.disabled = false;
+			send.disabled = false;
+			send.removeClass('is-loading');
+			input.focus();
+		}
+	}
+
+	private async renderChatAnswer(container: HTMLElement, answer: string): Promise<void> {
+		await loadMathJax();
+		container.empty();
+		this.renderRichTranslation(container, normalizeChatMath(answer));
+		await finishRenderMath();
+		container.scrollIntoView({ block: 'nearest' });
+	}
+
+	private appendChatMessage(role: ChatMessage['role'], text: string): HTMLElement {
+		if (!this.conversationEl) {
+			throw new Error('The conversation panel is unavailable.');
+		}
+		this.conversationEl.querySelector('.pdf-translator-conversation-empty')?.remove();
+		return this.conversationEl.createDiv({
+			cls: `pdf-translator-chat-message is-${role}`,
+			text,
+		});
+	}
+
+	private getAssistantContext(): PaperAssistantContext {
+		const documentText = this.pages
+			.map((page) => `Page ${page.pageNumber}\n${getPageText(page)}`)
+			.join('\n\n')
+			.slice(0, 120_000);
+		return {
+			title: this.documentContext.title,
+			abstract: this.documentContext.abstract,
+			documentText,
+		};
 	}
 
 	private renderPageShells(pages: ParsedPage[]): HTMLElement {
@@ -399,9 +1018,10 @@ export class PdfTranslatorView extends FileView {
 				page.pageNumber,
 				pages.length,
 			);
+			const cachedTranslation = this.translationCache?.getPage(page.pageNumber);
 			const bodyEl = translationSurface.createDiv({
 				cls: 'pdf-translator-translation-body is-pending',
-				text: 'Waiting...',
+				text: cachedTranslation ? 'Loading saved translation...' : 'Waiting...',
 				attr: { 'aria-busy': 'false' },
 			});
 			this.translationPages.set(page.pageNumber, {
@@ -410,8 +1030,13 @@ export class PdfTranslatorView extends FileView {
 				canvas,
 				page,
 				pageEl,
+				sourceSurface,
+				translationColumn,
 			});
-			this.pageStates.set(page.pageNumber, 'idle');
+			this.pageStates.set(
+				page.pageNumber,
+				cachedTranslation ? 'cached' : 'idle',
+			);
 		}
 
 		return documentEl;
@@ -425,7 +1050,18 @@ export class PdfTranslatorView extends FileView {
 		const toolbar = column.createDiv({ cls: 'pdf-translator-page-toolbar' });
 		const mode = toolbar.createDiv({ cls: 'pdf-translator-page-mode' });
 		mode.createSpan({ text: '自动' });
-		mode.createSpan({ cls: 'pdf-translator-mode-badge', text: 'ON' });
+		const autoToggle = mode.createEl('button', {
+			cls: 'pdf-translator-mode-toggle',
+			attr: {
+				type: 'button',
+				'aria-label': '切换自动翻译',
+			},
+		});
+		this.autoToggleButtons.add(autoToggle);
+		autoToggle.addEventListener('click', () => {
+			this.setAutoTranslateEnabled(!this.autoTranslateEnabled);
+		});
+		this.updateAutoTranslateButtons();
 		toolbar.createSpan({
 			cls: 'pdf-translator-page-number',
 			text: `${pageNumber} / ${pageCount}`,
@@ -446,6 +1082,35 @@ export class PdfTranslatorView extends FileView {
 		return button;
 	}
 
+	private setAutoTranslateEnabled(enabled: boolean): void {
+		if (enabled === this.autoTranslateEnabled) {
+			return;
+		}
+		this.autoTranslateEnabled = enabled;
+		this.updateAutoTranslateButtons();
+		if (enabled) {
+			this.scheduleVisiblePageScan(this.loadGeneration);
+			if (!this.assistantSummary) {
+				void this.loadAssistantSummary(this.loadGeneration);
+			}
+			return;
+		}
+		this.assistantGeneration += 1;
+		this.assistantAbortController?.abort();
+		this.assistantAbortController = null;
+		if (!this.assistantSummary) {
+			this.renderAssistantIdle();
+		}
+	}
+
+	private updateAutoTranslateButtons(): void {
+		for (const button of this.autoToggleButtons) {
+			button.setText(this.autoTranslateEnabled ? 'ON' : 'OFF');
+			button.setAttribute('aria-pressed', String(this.autoTranslateEnabled));
+			button.toggleClass('is-enabled', this.autoTranslateEnabled);
+		}
+	}
+
 	private observeVisiblePages(documentEl: HTMLElement, generation: number): void {
 		const ownerWindow = documentEl.ownerDocument.defaultView;
 		if (!ownerWindow) {
@@ -455,15 +1120,29 @@ export class PdfTranslatorView extends FileView {
 		this.scrollRoot = documentEl;
 		this.scrollWindow = ownerWindow;
 		this.scrollHandler = () => {
+			this.scanVisiblePages(generation, false);
 			this.scheduleVisiblePageScan(generation);
 		};
 		this.scrollEndHandler = () => {
-			this.translateVisiblePages(generation);
+			this.scanVisiblePages(generation, true);
+		};
+		this.wheelHandler = (event) => {
+			if (!event.ctrlKey) {
+				return;
+			}
+			event.preventDefault();
+			event.stopPropagation();
+			this.setZoomAtPoint(
+				this.zoom + (event.deltaY < 0 ? 0.1 : -0.1),
+				event.clientX,
+				event.clientY,
+			);
 		};
 		documentEl.addEventListener('scroll', this.scrollHandler, { passive: true });
 		documentEl.addEventListener('scrollend', this.scrollEndHandler);
+		documentEl.addEventListener('wheel', this.wheelHandler, { passive: false });
 		ownerWindow.addEventListener('resize', this.scrollHandler);
-		this.translateVisiblePages(generation);
+		this.scanVisiblePages(generation, true);
 	}
 
 	private scheduleVisiblePageScan(generation: number): void {
@@ -476,16 +1155,23 @@ export class PdfTranslatorView extends FileView {
 		}
 		this.visibilityTimer = ownerWindow.setTimeout(() => {
 			this.visibilityTimer = null;
-			this.translateVisiblePages(generation);
+			this.scanVisiblePages(generation, true);
 		}, 180);
 	}
 
-	private translateVisiblePages(generation: number): void {
+	private scanVisiblePages(
+		generation: number,
+		allowTranslation: boolean,
+	): void {
 		const root = this.scrollRoot;
 		if (!root || generation !== this.loadGeneration) {
 			return;
 		}
+		if (this.translationDocked && this.contentEl.clientWidth <= 860) {
+			this.setTranslationDocked(false, false);
+		}
 		const rootRect = root.getBoundingClientRect();
+		const renderMargin = rootRect.height * 1.25;
 		let mostVisiblePage = 0;
 		let greatestVisibility = 0;
 		for (const [pageNumber, elements] of this.translationPages) {
@@ -496,11 +1182,25 @@ export class PdfTranslatorView extends FileView {
 					Math.max(rootRect.top, pageRect.top),
 			);
 			const visibility = pageRect.height > 0 ? visibleHeight / pageRect.height : 0;
+			const nearViewport =
+				pageRect.bottom >= rootRect.top - renderMargin &&
+				pageRect.top <= rootRect.bottom + renderMargin;
+			if (nearViewport) {
+				void this.ensurePageRendered(pageNumber, generation).catch((error: unknown) => {
+					elements.sourceSurface.addClass('is-error');
+					elements.sourceSurface.setAttribute('aria-label', getErrorMessage(error));
+				});
+				if (this.pageStates.get(pageNumber) === 'cached') {
+					void this.renderCachedPage(pageNumber, generation);
+				}
+			}
 			if (visibility > greatestVisibility) {
 				greatestVisibility = visibility;
 				mostVisiblePage = pageNumber;
 			}
 			if (
+				allowTranslation &&
+				this.autoTranslateEnabled &&
 				this.pageStates.get(pageNumber) === 'idle' &&
 				visibility >= 0.35
 			) {
@@ -508,6 +1208,8 @@ export class PdfTranslatorView extends FileView {
 			}
 		}
 		if (mostVisiblePage > 0) {
+			this.activePageNumber = mostVisiblePage;
+			this.updateDockedTranslationPage(mostVisiblePage);
 			this.setActiveOutlinePage(mostVisiblePage);
 		}
 	}
@@ -516,6 +1218,36 @@ export class PdfTranslatorView extends FileView {
 		for (const [itemPage, items] of this.outlineItems) {
 			for (const item of items) {
 				item.toggleClass('is-active', itemPage === pageNumber);
+			}
+		}
+	}
+
+	private async renderCachedPage(
+		pageNumber: number,
+		loadGeneration: number,
+	): Promise<void> {
+		if (
+			loadGeneration !== this.loadGeneration ||
+			this.pageStates.get(pageNumber) !== 'cached'
+		) {
+			return;
+		}
+		const elements = this.translationPages.get(pageNumber);
+		const translation = this.translationCache?.getPage(pageNumber);
+		if (!elements || !translation) {
+			this.pageStates.set(pageNumber, 'idle');
+			return;
+		}
+		this.pageStates.set(pageNumber, 'loading');
+		try {
+			await this.renderPageTranslation(elements, translation);
+			if (loadGeneration === this.loadGeneration) {
+				this.pageStates.set(pageNumber, 'complete');
+			}
+		} catch (error) {
+			if (loadGeneration === this.loadGeneration) {
+				this.pageStates.set(pageNumber, 'error');
+				this.renderPageTranslationError(elements, error);
 			}
 		}
 	}
@@ -544,7 +1276,6 @@ export class PdfTranslatorView extends FileView {
 		this.pageAbortControllers.set(pageNumber, abortController);
 		this.pageStates.set(pageNumber, 'loading');
 		this.setPageLoading(elements, 'Rendering page...');
-		this.setStatus(`Preparing page ${pageNumber}...`, 'working');
 
 		try {
 			await this.ensurePageRendered(pageNumber, loadGeneration);
@@ -553,17 +1284,21 @@ export class PdfTranslatorView extends FileView {
 			}
 
 			this.setPageLoading(elements, `Translating page ${pageNumber}...`);
-			this.setStatus(`Translating page ${pageNumber}...`, 'working');
 			await this.preparePageTranslationStream(elements);
 			const config = this.getRuntimeConfig();
+			const requestWindow = elements.canvas.ownerDocument.defaultView;
+			if (!requestWindow) {
+				throw new Error('The reader window is unavailable.');
+			}
 			const translations = await translatePage(
 				config,
 				elements.page,
 				this.getPageContext(pageNumber),
 				elements.canvas.toDataURL('image/png'),
 				{
+					requestWindow,
 					signal: abortController.signal,
-					onBlock: async (block, index) => {
+					onBlock: async (block) => {
 						if (!this.isCurrentPageRequest(
 							pageNumber,
 							requestGeneration,
@@ -572,10 +1307,6 @@ export class PdfTranslatorView extends FileView {
 							return;
 						}
 						await this.appendStreamedTranslationBlock(elements, block);
-						this.setStatus(
-							`Translating page ${pageNumber} · ${index + 1} blocks`,
-							'working',
-						);
 					},
 				},
 			);
@@ -585,7 +1316,7 @@ export class PdfTranslatorView extends FileView {
 
 			await this.renderPageTranslation(elements, translations);
 			this.pageStates.set(pageNumber, 'complete');
-			this.updateProgressStatus();
+			await this.persistPageTranslation(pageNumber, translations);
 		} catch (error) {
 			if (this.isCurrentPageRequest(pageNumber, requestGeneration, loadGeneration)) {
 				this.pageStates.set(pageNumber, 'error');
@@ -602,19 +1333,47 @@ export class PdfTranslatorView extends FileView {
 		}
 	}
 
+	private async persistPageTranslation(
+		pageNumber: number,
+		translation: TranslationDocument,
+	): Promise<void> {
+		try {
+			await this.translationCache?.setPage(pageNumber, translation);
+		} catch (error) {
+			new Notice(
+				`Could not cache translation for page ${pageNumber}: ${getErrorMessage(error)}`,
+			);
+		}
+	}
+
 	private async ensurePageRendered(
 		pageNumber: number,
 		loadGeneration: number,
 	): Promise<void> {
-		const existing = this.pageRenderPromises.get(pageNumber);
-		if (existing) {
-			await existing;
+		if (loadGeneration !== this.loadGeneration) {
 			return;
 		}
 		const elements = this.translationPages.get(pageNumber);
 		const document = this.pdfDocument;
 		if (!elements || !document) {
 			throw new Error(`Page ${pageNumber} is unavailable.`);
+		}
+		const ownerWindow = elements.canvas.ownerDocument.defaultView;
+		const pixelRatio = Math.min(ownerWindow?.devicePixelRatio ?? 1, 2);
+		const displayWidth = Math.max(
+			elements.sourceSurface.getBoundingClientRect().width,
+			elements.page.width * 1.4,
+		);
+		const targetCanvasWidth = Math.ceil(displayWidth * pixelRatio);
+		if ((this.renderedCanvasWidths.get(pageNumber) ?? 0) >= targetCanvasWidth * 0.92) {
+			return;
+		}
+
+		const existing = this.pageRenderPromises.get(pageNumber);
+		if (existing) {
+			await existing;
+			await this.ensurePageRendered(pageNumber, loadGeneration);
+			return;
 		}
 
 		const rendering = (async () => {
@@ -623,7 +1382,15 @@ export class PdfTranslatorView extends FileView {
 				if (loadGeneration !== this.loadGeneration) {
 					return;
 				}
-				await renderPdfPage(pdfPage, elements.canvas);
+				const renderedWidth = await renderPdfPage(
+					pdfPage,
+					elements.canvas,
+					displayWidth,
+				);
+				if (loadGeneration === this.loadGeneration) {
+					this.renderedCanvasWidths.set(pageNumber, renderedWidth);
+					elements.sourceSurface.removeClass('is-error');
+				}
 			} finally {
 				pdfPage.cleanup();
 			}
@@ -631,9 +1398,10 @@ export class PdfTranslatorView extends FileView {
 		this.pageRenderPromises.set(pageNumber, rendering);
 		try {
 			await rendering;
-		} catch (error) {
-			this.pageRenderPromises.delete(pageNumber);
-			throw error;
+		} finally {
+			if (this.pageRenderPromises.get(pageNumber) === rendering) {
+				this.pageRenderPromises.delete(pageNumber);
+			}
 		}
 	}
 
@@ -713,7 +1481,7 @@ export class PdfTranslatorView extends FileView {
 			page.segments.map((segment) => [segment.id, segment]),
 		);
 		const blockEl = this.createTranslationBlock(bodyEl, translatedBlock.kind);
-		for (const segment of translatedBlock.segments) {
+		for (const [segmentIndex, segment] of translatedBlock.segments.entries()) {
 			const sourceText = segment.sourceSegmentIds
 				.map((id) => sourceSegments.get(id)?.text ?? '')
 				.filter(Boolean)
@@ -726,7 +1494,10 @@ export class PdfTranslatorView extends FileView {
 				},
 			});
 			segmentEl.dataset.segmentId = segment.sourceSegmentIds[0] ?? '';
-			this.renderRichTranslation(segmentEl, segment.translation);
+			const translation = translatedBlock.kind === 'list-item' && segmentIndex === 0
+				? stripLeadingListMarker(segment.translation)
+				: segment.translation;
+			this.renderRichTranslation(segmentEl, translation);
 			this.bindSegmentInteractions(
 				segmentEl,
 				segment.sourceSegmentIds,
@@ -918,27 +1689,11 @@ export class PdfTranslatorView extends FileView {
 		}
 	}
 
-	private updateProgressStatus(): void {
-		const translated = [...this.pageStates.values()].filter(
-			(state) => state === 'complete',
-		).length;
-		this.setStatus(`${translated} / ${this.pages.length} pages translated`, 'complete');
-	}
-
-	private setStatus(text: string, state: 'working' | 'complete' | 'error'): void {
-		if (!this.statusEl) {
-			return;
-		}
-		this.statusEl.setText(text);
-		this.statusEl.dataset.state = state;
-	}
-
 	private renderPageTranslationError(
 		elements: TranslationPageElements,
 		error: unknown,
 	): void {
 		const message = getErrorMessage(error);
-		this.setStatus(`Page ${elements.page.pageNumber}: ${message}`, 'error');
 		elements.bodyEl.empty();
 		elements.bodyEl.removeClass('is-loading', 'is-pending', 'is-streaming');
 		elements.bodyEl.addClass('is-error');
@@ -965,12 +1720,23 @@ export class PdfTranslatorView extends FileView {
 		this.pageAbortControllers.clear();
 	}
 
+	private abortAssistantRequests(): void {
+		this.assistantGeneration += 1;
+		this.assistantAbortController?.abort();
+		this.chatAbortController?.abort();
+		this.assistantAbortController = null;
+		this.chatAbortController = null;
+	}
+
 	private disconnectVisibilityTracking(): void {
 		if (this.scrollRoot && this.scrollHandler) {
 			this.scrollRoot.removeEventListener('scroll', this.scrollHandler);
 		}
 		if (this.scrollRoot && this.scrollEndHandler) {
 			this.scrollRoot.removeEventListener('scrollend', this.scrollEndHandler);
+		}
+		if (this.scrollRoot && this.wheelHandler) {
+			this.scrollRoot.removeEventListener('wheel', this.wheelHandler);
 		}
 		if (this.scrollWindow && this.scrollHandler) {
 			this.scrollWindow.removeEventListener('resize', this.scrollHandler);
@@ -982,6 +1748,7 @@ export class PdfTranslatorView extends FileView {
 		this.scrollWindow = null;
 		this.scrollHandler = null;
 		this.scrollEndHandler = null;
+		this.wheelHandler = null;
 		this.visibilityTimer = null;
 	}
 
@@ -1047,32 +1814,6 @@ function repairSpacedHeading(value: string): string {
 		.trim();
 }
 
-function getTitleTerms(title: string): string[] {
-	const stopWords = new Set(['the', 'and', 'with', 'for', 'from', 'into', 'using']);
-	const terms: string[] = [];
-	for (const term of title.split(/[^\p{L}\p{N}-]+/u)) {
-		const normalized = term.trim();
-		if (
-			normalized.length < 3 ||
-			stopWords.has(normalized.toLowerCase()) ||
-			terms.some((existing) => existing.toLowerCase() === normalized.toLowerCase())
-		) {
-			continue;
-		}
-		terms.push(normalized);
-		if (terms.length === 8) {
-			break;
-		}
-	}
-	return terms;
-}
-
-function splitSummarySentences(value: string): string[] {
-	return (value.match(/[^.!?。！？]+[.!?。！？]?/gu) ?? [])
-		.map((sentence) => sentence.trim())
-		.filter(Boolean);
-}
-
 function extractDocumentContext(pages: ParsedPage[]): DocumentTranslationContext {
 	const firstPage = pages[0];
 	if (!firstPage) {
@@ -1119,6 +1860,41 @@ function readSegmentPageNumber(segmentId: string): number | null {
 		return null;
 	}
 	return Number.parseInt(match[1], 10);
+}
+
+function normalizeChatMath(value: string): string {
+	return value
+		.split(/(\n{2,})/u)
+		.map((block) => {
+			const trimmed = block.trim();
+			if (
+				!trimmed ||
+				block.startsWith('\n\n') ||
+				/\$|\\\[|\\\(/u.test(trimmed) ||
+				!looksLikeBareMathBlock(trimmed)
+			) {
+				return block;
+			}
+			const latex = trimmed
+				.replace(/[Σ∑]/gu, '\\sum')
+				.replace(/\blog\s*(?=\()/gu, '\\log')
+				.replace(/\bexp\s*(?=\()/gu, '\\exp')
+				.replace(/\n+/gu, ' \\\\ ');
+			return `$$${latex}$$`;
+		})
+		.join('');
+}
+
+function looksLikeBareMathBlock(value: string): boolean {
+	if (/\p{Script=Han}/u.test(value)) {
+		return false;
+	}
+	const signals = value.match(/[=_^]|[Σ∑]|\\[A-Za-z]+|\b(?:log|exp)\s*\(/gu) ?? [];
+	return signals.length >= 2 && (value.includes('=') || /[Σ∑]|\\[A-Za-z]+/u.test(value));
+}
+
+function stripLeadingListMarker(value: string): string {
+	return value.replace(/^(?:[\s\u00a0]*[•·●▪◦‣⁃*-])+[\s\u00a0]*/u, '');
 }
 
 function looksLikeLatexFragment(value: string): boolean {

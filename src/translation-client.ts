@@ -16,9 +16,12 @@ export interface PageTranslationContext {
 }
 
 export interface TranslationStreamOptions {
+	requestWindow: Window;
 	signal?: AbortSignal;
 	onBlock?: (block: TranslationBlock, index: number) => Promise<void> | void;
 }
+
+export const TRANSLATION_LANGUAGE = 'Simplified Chinese';
 
 const BLOCK_KINDS = new Set<BlockKind>([
 	'heading',
@@ -27,7 +30,7 @@ const BLOCK_KINDS = new Set<BlockKind>([
 	'display-math',
 ]);
 
-const SYSTEM_PROMPT = `You are a professional academic paper translator and mathematical typesetter. Translate only the requested current page into Simplified Chinese.
+const SYSTEM_PROMPT = `You are a professional academic paper translator and mathematical typesetter. Translate only the requested current page into ${TRANSLATION_LANGUAGE}.
 
 The user message contains document context, structured text extracted from the current PDF page, and a high-resolution image of that same page. The title, abstract, and previous-page text are context only: never include translations of them unless they also occur in a current-page segment.
 
@@ -35,7 +38,7 @@ The PDF image is the authoritative source for mathematics and layout. PDF-extrac
 
 You may merge adjacent source blocks and segments when the image shows that they form one visual paragraph or equation. A merged output block lists every covered sourceBlockId, and a merged output segment lists every covered sourceSegmentId. Every source block id and source segment id must occur exactly once in the response. Never merge unrelated prose.
 
-Preserve variable names and mathematical meaning exactly. Use valid LaTeX inside $...$ for inline math and $$...$$ for display math. For a display equation, return the complete equation as one $$...$$ expression, including its equation number with \\tag{...} when visible. Preserve headings, paragraph boundaries, list items, citations, URLs, and proper nouns. Repair PDF line-wrap hyphenation.
+Preserve variable names and mathematical meaning exactly. Use valid LaTeX inside $...$ for inline math and $$...$$ for display math. For a display equation, return the complete equation as one $$...$$ expression, including its equation number with \\tag{...} when visible. Preserve headings, paragraph boundaries, list items, citations, URLs, and proper nouns. For list-item blocks, omit the leading bullet because the interface renders it separately. Repair PDF line-wrap hyphenation.
 
 The response uses JSON Lines so the interface can render each block immediately. Emit one complete JSON object for each visual block, in source order, followed by a newline. Do not wrap the objects in an array or outer object. Do not use Markdown fences or commentary. Each line must have this exact shape: {"sourceBlockIds":["p001-b001"],"kind":"paragraph","segments":[{"sourceSegmentIds":["p001-b001-s001"],"translation":"..."}]}.
 
@@ -46,7 +49,7 @@ export async function translatePage(
 	page: ParsedPage,
 	context: PageTranslationContext,
 	pageImageDataUrl: string,
-	options: TranslationStreamOptions = {},
+	options: TranslationStreamOptions,
 ): Promise<TranslationDocument> {
 	if (page.blocks.length === 0) {
 		throw new Error(`No extractable text was found on page ${page.pageNumber}.`);
@@ -83,9 +86,7 @@ export async function translatePage(
 		],
 	};
 
-	// requestUrl buffers the entire body, so the Fetch stream is required for SSE.
-	const requestWindow: Window = activeWindow;
-	const response = await requestWindow.fetch(endpoint, {
+	const response = await options.requestWindow.fetch(endpoint, {
 		method: 'POST',
 		headers: {
 			Authorization: `Bearer ${config.apiKey}`,
@@ -176,6 +177,33 @@ async function readBufferedTranslation(
 		await onBlock?.(block, index);
 	}
 	return blocks;
+}
+
+export async function readAssistantResponse(
+	response: Response,
+	onDelta?: (content: string) => Promise<void> | void,
+): Promise<string> {
+	const contentType = response.headers.get('content-type') ?? '';
+	if (!contentType.includes('text/event-stream')) {
+		const assistant = readAssistantMessage(
+			parseJson(await response.text(), 'The model returned invalid JSON.'),
+		);
+		await onDelta?.(assistant.content);
+		return assistant.content;
+	}
+	if (!response.body) {
+		throw new Error('The model response does not provide a readable stream.');
+	}
+
+	let content = '';
+	await readEventStream(response.body, async (delta) => {
+		content += delta;
+		await onDelta?.(delta);
+	});
+	if (!content) {
+		throw new Error('The model returned no text content.');
+	}
+	return content;
 }
 
 async function readEventStream(

@@ -1,5 +1,5 @@
 {
-	"id": "sample-plugin",
+	"id": "paper-pdf-translator",
 	"name": "PDF Translator",
 	"version": "1.0.0",
 	"minAppVersion": "1.11.4",
