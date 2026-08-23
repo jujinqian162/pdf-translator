@@ -41,6 +41,13 @@ export interface TranslationBlock {
 	segments: TranslationSegment[];
 }
 
+export interface TranslationIssue {
+	anchorBlockId?: string;
+	message: string;
+	rawTranslation?: string;
+}
+
 export interface TranslationDocument {
 	blocks: TranslationBlock[];
+	issues?: TranslationIssue[];
 }

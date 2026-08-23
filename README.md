@@ -1,13 +1,21 @@
 # PDF Translator
 
-PDF Translator is an Obsidian community plugin for reading and translating academic PDF papers with precise source-to-translation alignment.
+PDF Translator is an Obsidian community plugin for reading academic PDFs, producing layout-aware translations, and discussing a paper without leaving the reading workspace.
 
-It provides a continuous PDF reader, structured page translation, synchronized source highlighting, mathematical typesetting, paper summaries, and paper-aware conversations in one workspace.
+Unlike text-only PDF translators, it combines the PDF text layer with a rendered image of each page. The model can use its visual understanding to reconstruct equations, symbols, and reading order when PDF extraction loses mathematical structure. Source and translated sentences retain segment mappings, so hovering either side highlights its counterpart. A paper-aware AI assistant shares the document context and can summarize the paper or answer focused questions.
 
-## Model requirement
+![PDF Translator workspace with outline, PDF, translated equations, and AI assistant](assets/pdf-translator-workspace.png)
+
+## Design inspiration
+
+PDF Translator is an independent open-source project inspired by aspects of the academic PDF reading workflow found in Moonlight. It is not affiliated with, sponsored by, or endorsed by Moonlight, and does not claim to be an official Moonlight product. Moonlight and any related names or trademarks belong to their respective owners.
+
+The goal is to provide an open-source option for users who want a similar integrated paper-reading workflow inside Obsidian, while implementing the translation, alignment, formula rendering, caching, and assistant features independently.
+
+## Model requirements
 
 > [!IMPORTANT]
-> Configure an OpenAI-compatible model with **vision/image input support**. Page translation sends both structured PDF text and a rendered image of the current page. A text-only model cannot reliably reconstruct equations, symbols, figures, or page layout and is not supported for high-quality translation.
+> Page translation requires an OpenAI-compatible model with **vision/image input support**. A text-only model cannot reliably reconstruct equations, symbols, figures, or page layout. The AI assistant can use a separate text or multimodal model.
 
 The configured API should:
 
@@ -19,20 +27,21 @@ The configured API should:
 
 ## Features
 
-### Structured page translation
+### Vision-assisted page translation
 
-- Translates complete PDF pages instead of isolated sentences.
+- Translates complete PDF pages instead of isolated sentences, preserving the context needed for academic prose.
+- Sends both structured PDF text and a high-resolution page image to the translation model.
+- Uses the model's visual capability to reconstruct equations, accents, subscripts, superscripts, delimiters, and reading order that may be damaged in the PDF text layer.
 - Preserves headings, paragraphs, lists, inline formulas, and display equations.
-- Uses the rendered page image as the visual authority for equations and layout.
-- Maintains source block and segment mappings throughout translation.
-- Streams translated blocks into the interface as the model responds.
-- Renders mathematical expressions with MathJax.
+- Streams translated blocks into the interface and renders mathematical expressions with MathJax.
+- Keeps valid translations when one mapping is malformed. The affected location is marked with a visible warning and can be retranslated without hiding the rest of the page.
 
 ### Precise source alignment
 
-- Hover over source text to highlight the corresponding translation.
-- Hover over translated text to highlight the corresponding source region.
-- Supports translated blocks that combine PDF text fragments belonging to one visual paragraph or equation.
+- Maintains source block and sentence-level segment mappings throughout translation.
+- Hover over a source sentence to highlight its translated counterpart.
+- Hover over translated text to highlight the corresponding region on the original PDF.
+- Supports translated blocks that combine text-layer fragments belonging to one visual paragraph or equation.
 
 ### Flexible reading workspace
 
@@ -50,19 +59,21 @@ The configured API should:
 - Quickly scrolling across pages does not submit every intermediate page.
 - PDF rendering remains independent from model requests, so nearby pages can render while automatic translation is off.
 
-### Paper assistant
+### Paper-aware AI assistant
 
-- Generates key terms, a three-line summary, and a detailed summary in the translation language.
-- Summary generation is disabled while automatic translation is off unless a cached summary already exists.
-- Provides paper-aware conversations with streaming responses.
-- Renders LaTeX in assistant answers after streaming completes.
+- Uses paper title, abstract, and extracted document text as context.
+- Generates key terms, a three-line overview, and a detailed summary in the selected translation language.
+- Answers focused questions about the paper and distinguishes the paper's claims from general explanation.
+- Supports separate model choices for page translation and the AI assistant, selected directly where each model is used.
+- Streams answers and renders LaTeX after generation completes.
+- Summary generation remains disabled while automatic translation is off unless a cached summary already exists.
 
 ### Persistent cache
 
 - Stores completed page translations and paper summaries in the plugin directory.
 - Reopening a translated PDF reuses cached pages whether automatic translation is on or off.
 - Cached summaries can be displayed without another model request.
-- Cache validity includes the PDF path, file size, modification time, and cache schema version.
+- Cache validity includes the PDF path, file size, modification time, target language, and cache schema version.
 - Modifying the PDF automatically invalidates stale cached results.
 - The page refresh button explicitly retranslates that page and replaces its cache entry.
 
@@ -93,8 +104,9 @@ After the plugin is accepted into the Obsidian community directory:
 
 Open **Settings → PDF Translator** and configure:
 
+- **Translation language**: the language used for page translations, summaries, and assistant answers.
 - **API base URL**: the OpenAI-compatible API endpoint, without `/chat/completions` unless the provider requires the complete path.
-- **Model ID**: the exact identifier of a vision-capable model provided by the API service.
+- **Available models**: select **Add model**, then enter a display name and the exact model ID accepted by the API. Add one row for each model you want to use.
 - **API key secret**: a secret stored through Obsidian's SecretStorage interface.
 - **Translation font size**: the font size used by page translations.
 
@@ -104,9 +116,11 @@ API keys are not stored in plugin settings, cache files, or release artifacts.
 
 1. Open a PDF in Obsidian.
 2. Run **Open translation view** from the command palette, use the PDF context menu, or select the ribbon icon.
-3. Keep automatic translation off for manual control, or select **OFF** in a page toolbar to switch it on.
-4. Use the refresh icon on a page to translate or explicitly retranslate that page.
-5. Use the three-column toolbar icon to move the current page translation into an independent docked panel.
+3. Choose a vision-capable translation model from the selector in each translation toolbar. All page toolbars share the same selection.
+4. Choose the summary and conversation model from the selector beside the send button in the AI assistant.
+5. Keep automatic translation off for manual control, or select **OFF** in a page toolbar to switch it on.
+6. Use the refresh icon on a page to translate or explicitly retranslate that page. If only part of a model response cannot be aligned, the valid translation remains visible and the affected location offers its own **Retranslate this page** action.
+7. Use the three-column toolbar icon to move the current page translation into an independent docked panel.
 
 ## Data and privacy
 

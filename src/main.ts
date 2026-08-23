@@ -9,9 +9,12 @@ import {
 	TranslationCacheStore,
 } from './translation-cache';
 import {
+	ConfiguredModel,
 	DEFAULT_SETTINGS,
 	PdfTranslatorSettings,
 	PdfTranslatorSettingTab,
+	isTranslationLanguage,
+	normalizeConfiguredModels,
 } from './settings';
 
 export default class PdfTranslatorPlugin extends Plugin {
@@ -28,9 +31,22 @@ export default class PdfTranslatorPlugin extends Plugin {
 			PDF_TRANSLATOR_VIEW_TYPE,
 			(leaf) => new PdfTranslatorView(
 				leaf,
-				() => getRuntimeConfig(this.app, this.settings),
+				(purpose) => getRuntimeConfig(this.app, this.settings, purpose),
+				() => this.settings.models,
+				(purpose) => purpose === 'translation'
+					? this.settings.translationModelId
+					: this.settings.assistantModelId,
+				async (purpose, modelId) => {
+					const key = purpose === 'translation'
+						? 'translationModelId'
+						: 'assistantModelId';
+					this.settings[key] = modelId;
+					await this.saveSettings();
+				},
+				() => this.settings.translationLanguage,
 				() => this.settings.translationFontSize,
-				(file): Promise<PdfTranslationCache> => this.translationCacheStore.open(file),
+				(file, language): Promise<PdfTranslationCache> =>
+					this.translationCacheStore.open(file, language),
 			),
 		);
 
@@ -85,8 +101,54 @@ export default class PdfTranslatorPlugin extends Plugin {
 	}
 
 	private async loadSettings(): Promise<void> {
-		const stored = (await this.loadData()) as Partial<PdfTranslatorSettings>;
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, stored);
+		const stored = (await this.loadData()) as Partial<PdfTranslatorSettings> & {
+			modelId?: string;
+			modelIds?: unknown;
+		};
+		const {
+			modelId: storedModelId,
+			modelIds: storedModelIds,
+			...currentSettings
+		} = stored;
+		this.settings = Object.assign({}, DEFAULT_SETTINGS, currentSettings);
+		const legacyModelId = storedModelId?.trim() ?? '';
+		if (!this.settings.translationModelId.trim()) {
+			this.settings.translationModelId = legacyModelId;
+		}
+		if (!this.settings.assistantModelId.trim()) {
+			this.settings.assistantModelId = legacyModelId;
+		}
+		const storedModels = Array.isArray(this.settings.models)
+			? this.settings.models.filter(isConfiguredModel)
+			: [];
+		const legacyModelIds = Array.isArray(storedModelIds)
+			? storedModelIds.filter((value): value is string => typeof value === 'string')
+			: [];
+		const migratedIds = [
+			...legacyModelIds,
+			legacyModelId,
+			this.settings.translationModelId,
+			this.settings.assistantModelId,
+		]
+			.map((value) => value.trim())
+			.filter(Boolean);
+		this.settings.models = normalizeConfiguredModels([
+			...storedModels,
+			...migratedIds.map((id) => ({ id, name: id })),
+		]);
+		const availableIds = this.settings.models
+			.map((model) => model.id)
+			.filter(Boolean);
+		const fallbackModel = availableIds[0] ?? '';
+		if (!availableIds.includes(this.settings.translationModelId)) {
+			this.settings.translationModelId = fallbackModel;
+		}
+		if (!availableIds.includes(this.settings.assistantModelId)) {
+			this.settings.assistantModelId = fallbackModel;
+		}
+		if (!isTranslationLanguage(this.settings.translationLanguage)) {
+			this.settings.translationLanguage = DEFAULT_SETTINGS.translationLanguage;
+		}
 		const fontSize = Number(this.settings.translationFontSize);
 		this.settings.translationFontSize = [14, 16, 18, 20, 22, 24].includes(fontSize)
 			? fontSize
@@ -102,6 +164,12 @@ export default class PdfTranslatorPlugin extends Plugin {
 		});
 		await this.app.workspace.revealLeaf(leaf);
 	}
+}
+
+function isConfiguredModel(value: unknown): value is ConfiguredModel {
+	return typeof value === 'object' && value !== null &&
+		'id' in value && typeof value.id === 'string' &&
+		'name' in value && typeof value.name === 'string';
 }
 
 function isPdf(file: TAbstractFile | null): file is TFile {

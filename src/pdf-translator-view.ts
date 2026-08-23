@@ -22,7 +22,15 @@ import {
 	PdfLoadingTask,
 	renderPdfPage,
 } from './pdf-document';
-import { RuntimeConfig } from './runtime-config';
+import { UserFacingError } from './model-api';
+import {
+	ModelPurpose,
+	RuntimeConfig,
+} from './runtime-config';
+import {
+	ConfiguredModel,
+	TranslationLanguage,
+} from './settings';
 import { PdfTranslationCache } from './translation-cache';
 import {
 	PageTranslationContext,
@@ -34,6 +42,7 @@ import {
 	SourceSegment,
 	TranslationBlock,
 	TranslationDocument,
+	TranslationIssue,
 } from './types';
 
 export const PDF_TRANSLATOR_VIEW_TYPE = 'pdf-translator-view';
@@ -46,7 +55,8 @@ const MIN_ASSISTANT_WIDTH = 260;
 const MAX_ASSISTANT_WIDTH = 680;
 const MIN_DOCUMENT_WIDTH = 640;
 
-type PageTranslationState = 'idle' | 'cached' | 'loading' | 'complete' | 'error';
+type PageTranslationState =
+	'idle' | 'cached' | 'loading' | 'complete' | 'partial' | 'error';
 
 interface TranslationPageElements {
 	bodyEl: HTMLElement;
@@ -64,9 +74,19 @@ interface DocumentTranslationContext {
 }
 
 export class PdfTranslatorView extends FileView {
-	private readonly getRuntimeConfig: () => RuntimeConfig;
+	private readonly getRuntimeConfig: (purpose: ModelPurpose) => RuntimeConfig;
+	private readonly getModels: () => ConfiguredModel[];
+	private readonly getSelectedModelId: (purpose: ModelPurpose) => string;
+	private readonly setSelectedModel: (
+		purpose: ModelPurpose,
+		modelId: string,
+	) => Promise<void>;
+	private readonly getTranslationLanguage: () => TranslationLanguage;
 	private readonly getTranslationFontSize: () => number;
-	private readonly openTranslationCache: (file: TFile) => Promise<PdfTranslationCache>;
+	private readonly openTranslationCache: (
+		file: TFile,
+		language: TranslationLanguage,
+	) => Promise<PdfTranslationCache>;
 	private translationCache: PdfTranslationCache | null = null;
 	private pdfDocument: PdfDocument | null = null;
 	private loadingTask: PdfLoadingTask | null = null;
@@ -101,6 +121,8 @@ export class PdfTranslatorView extends FileView {
 	private chatSendEl: HTMLButtonElement | null = null;
 	private autoTranslateEnabled = false;
 	private autoToggleButtons = new Set<HTMLButtonElement>();
+	private translationModelSelects = new Set<HTMLSelectElement>();
+	private assistantModelSelect: HTMLSelectElement | null = null;
 	private translationDockToggleButton: HTMLButtonElement | null = null;
 	private translationDockEl: HTMLElement | null = null;
 	private activePageNumber = 0;
@@ -114,15 +136,30 @@ export class PdfTranslatorView extends FileView {
 	private zoom = 1;
 	private outlineCollapsed = false;
 	private assistantCollapsed = false;
+	private activeTranslationLanguage: TranslationLanguage | null = null;
 
 	constructor(
 		leaf: WorkspaceLeaf,
-		getRuntimeConfig: () => RuntimeConfig,
+		getRuntimeConfig: (purpose: ModelPurpose) => RuntimeConfig,
+		getModels: () => ConfiguredModel[],
+		getSelectedModelId: (purpose: ModelPurpose) => string,
+		setSelectedModel: (
+			purpose: ModelPurpose,
+			modelId: string,
+		) => Promise<void>,
+		getTranslationLanguage: () => TranslationLanguage,
 		getTranslationFontSize: () => number,
-		openTranslationCache: (file: TFile) => Promise<PdfTranslationCache>,
+		openTranslationCache: (
+			file: TFile,
+			language: TranslationLanguage,
+		) => Promise<PdfTranslationCache>,
 	) {
 		super(leaf);
 		this.getRuntimeConfig = getRuntimeConfig;
+		this.getModels = getModels;
+		this.getSelectedModelId = getSelectedModelId;
+		this.setSelectedModel = setSelectedModel;
+		this.getTranslationLanguage = getTranslationLanguage;
 		this.getTranslationFontSize = getTranslationFontSize;
 		this.openTranslationCache = openTranslationCache;
 		this.navigation = true;
@@ -146,9 +183,11 @@ export class PdfTranslatorView extends FileView {
 
 	async onLoadFile(file: TFile): Promise<void> {
 		const generation = ++this.loadGeneration;
+		const targetLanguage = this.getTranslationLanguage();
+		this.activeTranslationLanguage = targetLanguage;
 		await this.disposePdf();
 		this.resetView(file);
-		const cachePromise = this.openTranslationCache(file).catch((error: unknown) => {
+		const cachePromise = this.openTranslationCache(file, targetLanguage).catch((error: unknown) => {
 			new Notice(`Translation cache unavailable: ${getErrorMessage(error)}`);
 			return null;
 		});
@@ -214,10 +253,13 @@ export class PdfTranslatorView extends FileView {
 		this.segmentElements.clear();
 		this.outlineItems.clear();
 		this.autoToggleButtons.clear();
+		this.translationModelSelects.clear();
+		this.assistantModelSelect = null;
 		this.translationDockToggleButton = null;
 		this.translationDockEl = null;
 		this.activePageNumber = 0;
 		this.dockedPageNumber = 0;
+		this.activeTranslationLanguage = null;
 	}
 
 	protected async onClose(): Promise<void> {
@@ -234,6 +276,16 @@ export class PdfTranslatorView extends FileView {
 			'--pdf-translator-translation-font-size',
 			`${fontSize}px`,
 		);
+		this.updateModelSelectors();
+		const targetLanguage = this.getTranslationLanguage();
+		if (
+			this.file &&
+			this.activeTranslationLanguage &&
+			targetLanguage !== this.activeTranslationLanguage
+		) {
+			this.activeTranslationLanguage = targetLanguage;
+			void this.onLoadFile(this.file);
+		}
 	}
 
 	private resetView(file: TFile): void {
@@ -262,6 +314,8 @@ export class PdfTranslatorView extends FileView {
 		this.outlineItems.clear();
 		this.activeSegmentIds.clear();
 		this.autoToggleButtons.clear();
+		this.translationModelSelects.clear();
+		this.assistantModelSelect = null;
 		this.translationDockToggleButton = null;
 		this.translationDockEl = null;
 		this.activePageNumber = 0;
@@ -705,6 +759,11 @@ export class PdfTranslatorView extends FileView {
 				'aria-label': '询问这篇论文',
 			},
 		});
+		this.assistantModelSelect = this.createModelSelect(
+			composer,
+			'assistant',
+			'pdf-translator-assistant-model-select',
+		);
 		this.chatSendEl = composer.createEl('button', {
 			cls: 'clickable-icon pdf-translator-chat-send',
 			attr: { type: 'button', 'aria-label': '发送消息' },
@@ -788,7 +847,7 @@ export class PdfTranslatorView extends FileView {
 
 		try {
 			const summary = await generatePaperSummary(
-				this.getRuntimeConfig(),
+				this.getRuntimeConfig('assistant'),
 				this.getAssistantContext(),
 				{ requestWindow, signal: controller.signal },
 			);
@@ -874,9 +933,18 @@ export class PdfTranslatorView extends FileView {
 				text: message,
 			});
 		}
-		this.assistantSummaryEl?.createEl('button', {
+		const actionContainer = this.assistantSummaryEl?.createDiv({
+			cls: 'pdf-translator-error-actions',
+		});
+		if (!actionContainer) {
+			return;
+		}
+		if (getErrorAction(error) === 'configure') {
+			this.createOpenSettingsButton(actionContainer);
+		}
+		actionContainer.createEl('button', {
 			cls: 'mod-cta pdf-translator-assistant-retry',
-			text: '重试',
+			text: '重试生成',
 			attr: { type: 'button' },
 		}).addEventListener('click', () => {
 			void this.loadAssistantSummary(this.loadGeneration);
@@ -895,7 +963,7 @@ export class PdfTranslatorView extends FileView {
 			return;
 		}
 		input.value = '';
-		this.appendChatMessage('user', question);
+		const userEl = this.appendChatMessage('user', question);
 		this.chatHistory.push({ role: 'user', content: question });
 		const answerEl = this.appendChatMessage('assistant', '');
 		answerEl.addClass('is-streaming');
@@ -908,7 +976,7 @@ export class PdfTranslatorView extends FileView {
 
 		try {
 			answer = await chatWithPaper(
-				this.getRuntimeConfig(),
+				this.getRuntimeConfig('assistant'),
 				this.getAssistantContext(),
 				this.assistantSummary,
 				this.chatHistory,
@@ -926,8 +994,8 @@ export class PdfTranslatorView extends FileView {
 			this.chatHistory.push({ role: 'assistant', content: answer });
 		} catch (error) {
 			if (!controller.signal.aborted) {
-				answerEl.setText(getErrorMessage(error));
-				answerEl.addClass('is-error');
+				this.chatHistory.pop();
+				this.renderChatError(answerEl, userEl, question, error);
 			}
 		} finally {
 			answerEl.removeClass('is-streaming');
@@ -939,6 +1007,33 @@ export class PdfTranslatorView extends FileView {
 			send.removeClass('is-loading');
 			input.focus();
 		}
+	}
+
+	private renderChatError(
+		answerEl: HTMLElement,
+		userEl: HTMLElement,
+		question: string,
+		error: unknown,
+	): void {
+		answerEl.empty();
+		answerEl.addClass('is-error');
+		answerEl.createDiv({ text: getErrorMessage(error) });
+		const actions = answerEl.createDiv({ cls: 'pdf-translator-error-actions' });
+		if (getErrorAction(error) === 'configure') {
+			this.createOpenSettingsButton(actions);
+		}
+		const retryButton = actions.createEl('button', {
+			text: '重试回答',
+			attr: { type: 'button' },
+		});
+		retryButton.addEventListener('click', () => {
+			userEl.remove();
+			answerEl.remove();
+			if (this.chatInputEl) {
+				this.chatInputEl.value = question;
+			}
+			void this.sendChatMessage();
+		});
 	}
 
 	private async renderChatAnswer(container: HTMLElement, answer: string): Promise<void> {
@@ -1067,6 +1162,12 @@ export class PdfTranslatorView extends FileView {
 			text: `${pageNumber} / ${pageCount}`,
 		});
 		const actions = toolbar.createDiv({ cls: 'pdf-translator-page-actions' });
+		const modelSelect = this.createModelSelect(
+			actions,
+			'translation',
+			'pdf-translator-page-model-select',
+		);
+		this.translationModelSelects.add(modelSelect);
 		const button = actions.createEl('button', {
 			cls: 'clickable-icon pdf-translator-action',
 			attr: {
@@ -1085,6 +1186,18 @@ export class PdfTranslatorView extends FileView {
 	private setAutoTranslateEnabled(enabled: boolean): void {
 		if (enabled === this.autoTranslateEnabled) {
 			return;
+		}
+		if (enabled) {
+			try {
+				this.getRuntimeConfig('translation');
+			} catch (error) {
+				const message = getErrorMessage(error);
+				new Notice(message);
+				if (getErrorAction(error) === 'configure') {
+					this.renderConfigurationHint(error);
+				}
+				return;
+			}
 		}
 		this.autoTranslateEnabled = enabled;
 		this.updateAutoTranslateButtons();
@@ -1108,6 +1221,60 @@ export class PdfTranslatorView extends FileView {
 			button.setText(this.autoTranslateEnabled ? 'ON' : 'OFF');
 			button.setAttribute('aria-pressed', String(this.autoTranslateEnabled));
 			button.toggleClass('is-enabled', this.autoTranslateEnabled);
+		}
+	}
+
+	private createModelSelect(
+		container: HTMLElement,
+		purpose: ModelPurpose,
+		className: string,
+	): HTMLSelectElement {
+		const select = container.createEl('select', {
+			cls: `dropdown ${className}`,
+			attr: {
+				'aria-label': purpose === 'translation'
+					? 'Translation model'
+					: 'AI assistant model',
+			},
+		});
+		this.populateModelSelect(select, purpose);
+		select.addEventListener('change', () => {
+			void this.setSelectedModel(purpose, select.value);
+		});
+		return select;
+	}
+
+	private populateModelSelect(
+		select: HTMLSelectElement,
+		purpose: ModelPurpose,
+	): void {
+		select.empty();
+		const models = this.getModels().filter((model) => model.id.trim());
+		if (models.length === 0) {
+			select.createEl('option', {
+				text: 'Add a model in settings',
+				attr: { value: '' },
+			});
+			select.disabled = true;
+			return;
+		}
+		select.disabled = false;
+		for (const model of models) {
+			select.createEl('option', {
+				text: model.name.trim() || model.id,
+				attr: { value: model.id },
+			});
+		}
+		select.value = this.getSelectedModelId(purpose);
+		select.title = models.find((model) => model.id === select.value)?.id ?? '';
+	}
+
+	private updateModelSelectors(): void {
+		for (const select of this.translationModelSelects) {
+			this.populateModelSelect(select, 'translation');
+		}
+		if (this.assistantModelSelect) {
+			this.populateModelSelect(this.assistantModelSelect, 'assistant');
 		}
 	}
 
@@ -1242,7 +1409,10 @@ export class PdfTranslatorView extends FileView {
 		try {
 			await this.renderPageTranslation(elements, translation);
 			if (loadGeneration === this.loadGeneration) {
-				this.pageStates.set(pageNumber, 'complete');
+				this.pageStates.set(
+					pageNumber,
+					translation.issues?.length ? 'partial' : 'complete',
+				);
 			}
 		} catch (error) {
 			if (loadGeneration === this.loadGeneration) {
@@ -1261,7 +1431,10 @@ export class PdfTranslatorView extends FileView {
 			return;
 		}
 		const state = this.pageStates.get(pageNumber);
-		if (state === 'loading' || (state === 'complete' && !retry)) {
+		if (
+			state === 'loading' ||
+			((state === 'complete' || state === 'partial') && !retry)
+		) {
 			return;
 		}
 		const elements = this.translationPages.get(pageNumber);
@@ -1285,7 +1458,7 @@ export class PdfTranslatorView extends FileView {
 
 			this.setPageLoading(elements, `Translating page ${pageNumber}...`);
 			await this.preparePageTranslationStream(elements);
-			const config = this.getRuntimeConfig();
+			const config = this.getRuntimeConfig('translation');
 			const requestWindow = elements.canvas.ownerDocument.defaultView;
 			if (!requestWindow) {
 				throw new Error('The reader window is unavailable.');
@@ -1315,7 +1488,10 @@ export class PdfTranslatorView extends FileView {
 			}
 
 			await this.renderPageTranslation(elements, translations);
-			this.pageStates.set(pageNumber, 'complete');
+			this.pageStates.set(
+				pageNumber,
+				translations.issues?.length ? 'partial' : 'complete',
+			);
 			await this.persistPageTranslation(pageNumber, translations);
 		} catch (error) {
 			if (this.isCurrentPageRequest(pageNumber, requestGeneration, loadGeneration)) {
@@ -1465,11 +1641,66 @@ export class PdfTranslatorView extends FileView {
 		bodyEl.removeClass('is-loading', 'is-pending', 'is-error', 'is-streaming');
 		bodyEl.setAttribute('aria-busy', 'false');
 
+		const issuesByAnchor = new Map<string, TranslationIssue[]>();
+		for (const issue of translations.issues ?? []) {
+			const key = issue.anchorBlockId ?? '';
+			const anchoredIssues = issuesByAnchor.get(key) ?? [];
+			anchoredIssues.push(issue);
+			issuesByAnchor.set(key, anchoredIssues);
+		}
+
 		for (const translatedBlock of translations.blocks) {
 			this.renderTranslationBlock(bodyEl, page, translatedBlock);
+			for (const blockId of translatedBlock.sourceBlockIds) {
+				const anchoredIssues = issuesByAnchor.get(blockId);
+				if (anchoredIssues) {
+					this.renderTranslationIssues(bodyEl, page.pageNumber, anchoredIssues);
+					issuesByAnchor.delete(blockId);
+				}
+			}
+		}
+		for (const remainingIssues of issuesByAnchor.values()) {
+			this.renderTranslationIssues(bodyEl, page.pageNumber, remainingIssues);
 		}
 
 		await finishRenderMath();
+	}
+
+	private renderTranslationIssues(
+		bodyEl: HTMLElement,
+		pageNumber: number,
+		issues: TranslationIssue[],
+	): void {
+		const warning = bodyEl.createDiv({
+			cls: 'pdf-translator-translation-warning',
+			attr: { role: 'status' },
+		});
+		const header = warning.createDiv({
+			cls: 'pdf-translator-translation-warning-header',
+		});
+		setIcon(header.createSpan(), 'triangle-alert');
+		header.createEl('strong', { text: '此处翻译可能不完整' });
+		const messages = warning.createEl('ul');
+		for (const issue of issues) {
+			messages.createEl('li', { text: issue.message });
+			if (issue.rawTranslation) {
+				const raw = warning.createDiv({
+					cls: 'pdf-translator-translation-warning-output',
+				});
+				raw.createDiv({
+					cls: 'pdf-translator-translation-warning-label',
+					text: '未能对齐的模型输出',
+				});
+				this.renderRichTranslation(raw, issue.rawTranslation);
+			}
+		}
+		const retryButton = warning.createEl('button', {
+			text: '重新翻译本页',
+			attr: { type: 'button' },
+		});
+		retryButton.addEventListener('click', () => {
+			void this.startPageTranslation(pageNumber, true);
+		});
 	}
 
 	private renderTranslationBlock(
@@ -1633,7 +1864,10 @@ export class PdfTranslatorView extends FileView {
 
 	private async revealOrTranslate(segmentId: string): Promise<void> {
 		const pageNumber = readSegmentPageNumber(segmentId);
-		if (pageNumber !== null && this.pageStates.get(pageNumber) !== 'complete') {
+		if (
+			pageNumber !== null &&
+			!isReadableTranslationState(this.pageStates.get(pageNumber))
+		) {
 			await this.startPageTranslation(pageNumber, false);
 		}
 		this.revealTranslation(segmentId);
@@ -1692,14 +1926,50 @@ export class PdfTranslatorView extends FileView {
 	private renderPageTranslationError(
 		elements: TranslationPageElements,
 		error: unknown,
+		showNotice = true,
 	): void {
 		const message = getErrorMessage(error);
 		elements.bodyEl.empty();
 		elements.bodyEl.removeClass('is-loading', 'is-pending', 'is-streaming');
 		elements.bodyEl.addClass('is-error');
 		elements.bodyEl.setAttribute('aria-busy', 'false');
-		elements.bodyEl.setText(message);
-		new Notice(message);
+		const content = elements.bodyEl.createDiv({
+			cls: 'pdf-translator-error-content',
+		});
+		content.createDiv({ text: message });
+		const actions = content.createDiv({ cls: 'pdf-translator-error-actions' });
+		if (getErrorAction(error) === 'configure') {
+			this.createOpenSettingsButton(actions);
+		}
+		const retryButton = actions.createEl('button', {
+			cls: 'mod-cta',
+			text: '重试翻译',
+			attr: { type: 'button' },
+		});
+		retryButton.addEventListener('click', () => {
+			void this.startPageTranslation(elements.page.pageNumber, true);
+		});
+		if (showNotice) {
+			new Notice(message);
+		}
+	}
+
+	private renderConfigurationHint(error: unknown): void {
+		const elements = this.translationPages.get(this.activePageNumber) ??
+			this.translationPages.values().next().value;
+		if (elements) {
+			this.renderPageTranslationError(elements, error, false);
+		}
+	}
+
+	private createOpenSettingsButton(container: HTMLElement): void {
+		const button = container.createEl('button', {
+			text: '查看配置位置',
+			attr: { type: 'button' },
+		});
+		button.addEventListener('click', () => {
+			new Notice('请打开设置，在第三方插件列表中选择本插件。');
+		});
 	}
 
 	private renderFatalError(error: unknown): void {
@@ -1995,6 +2265,16 @@ function isEscaped(value: string, index: number): boolean {
 	return slashCount % 2 === 1;
 }
 
+function isReadableTranslationState(
+	state: PageTranslationState | undefined,
+): boolean {
+	return state === 'complete' || state === 'partial';
+}
+
+function getErrorAction(error: unknown): UserFacingError['action'] | null {
+	return error instanceof UserFacingError ? error.action : null;
+}
+
 function getErrorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : 'An unexpected error occurred.';
+	return error instanceof Error ? error.message : '发生了意外错误，请重试。';
 }

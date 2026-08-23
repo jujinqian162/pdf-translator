@@ -1,13 +1,15 @@
 import { App, normalizePath, TFile } from 'obsidian';
 import { PaperSummary } from './assistant-client';
+import { TranslationLanguage } from './settings';
 import {
 	BlockKind,
 	TranslationBlock,
 	TranslationDocument,
+	TranslationIssue,
 	TranslationSegment,
 } from './types';
 
-const CACHE_SCHEMA_VERSION = 1;
+const CACHE_SCHEMA_VERSION = 2;
 const BLOCK_KINDS = new Set<BlockKind>([
 	'heading',
 	'paragraph',
@@ -19,6 +21,7 @@ interface CacheIdentity {
 	path: string;
 	size: number;
 	mtime: number;
+	targetLanguage: TranslationLanguage;
 }
 
 interface CacheData {
@@ -78,9 +81,9 @@ export class TranslationCacheStore {
 		this.cacheDirectory = normalizePath(`${pluginDirectory}/cache`);
 	}
 
-	open(file: TFile): Promise<PdfTranslationCache> {
-		const identity = getIdentity(file);
-		const sessionKey = `${identity.path}\u0000${identity.size}\u0000${identity.mtime}`;
+	open(file: TFile, targetLanguage: TranslationLanguage): Promise<PdfTranslationCache> {
+		const identity = getIdentity(file, targetLanguage);
+		const sessionKey = `${identity.path}\u0000${identity.size}\u0000${identity.mtime}\u0000${targetLanguage}`;
 		const existing = this.sessions.get(sessionKey);
 		if (existing) {
 			return existing;
@@ -92,16 +95,31 @@ export class TranslationCacheStore {
 
 	private async load(identity: CacheIdentity): Promise<PdfTranslationCache> {
 		const cachePath = normalizePath(
-			`${this.cacheDirectory}/${hashPath(identity.path)}.json`,
+			`${this.cacheDirectory}/${hashPath(`${identity.path}\u0000${identity.targetLanguage}`)}.json`,
 		);
+		const candidatePaths = [cachePath];
+		if (identity.targetLanguage === 'Simplified Chinese') {
+			candidatePaths.push(normalizePath(
+				`${this.cacheDirectory}/${hashPath(identity.path)}.json`,
+			));
+		}
 		let data = createEmptyCache(identity);
-		if (await this.app.vault.adapter.exists(cachePath)) {
+		for (const candidatePath of candidatePaths) {
+			if (!(await this.app.vault.adapter.exists(candidatePath))) {
+				continue;
+			}
 			try {
 				const parsed = JSON.parse(
-					await this.app.vault.adapter.read(cachePath),
+					await this.app.vault.adapter.read(candidatePath),
 				) as unknown;
 				if (isCacheData(parsed, identity)) {
 					data = parsed;
+					break;
+				}
+				const migrated = readLegacyCacheData(parsed, identity);
+				if (migrated) {
+					data = migrated;
+					break;
 				}
 			} catch {
 				// A damaged cache is treated as a miss and replaced after the next result.
@@ -116,11 +134,15 @@ export class TranslationCacheStore {
 	}
 }
 
-function getIdentity(file: TFile): CacheIdentity {
+function getIdentity(
+	file: TFile,
+	targetLanguage: TranslationLanguage,
+): CacheIdentity {
 	return {
 		path: file.path,
 		size: file.stat.size,
 		mtime: file.stat.mtime,
+		targetLanguage,
 	};
 }
 
@@ -154,6 +176,7 @@ function isCacheData(value: unknown, identity: CacheIdentity): value is CacheDat
 		value.pdf.path !== identity.path ||
 		value.pdf.size !== identity.size ||
 		value.pdf.mtime !== identity.mtime ||
+		value.pdf.targetLanguage !== identity.targetLanguage ||
 		!isRecord(value.pages)
 	) {
 		return false;
@@ -164,9 +187,52 @@ function isCacheData(value: unknown, identity: CacheIdentity): value is CacheDat
 	return value.summary === undefined || isPaperSummary(value.summary);
 }
 
+function readLegacyCacheData(
+	value: unknown,
+	identity: CacheIdentity,
+): CacheData | null {
+	if (
+		identity.targetLanguage !== 'Simplified Chinese' ||
+		!isRecord(value) ||
+		value.version !== 1 ||
+		!isRecord(value.pdf) ||
+		value.pdf.path !== identity.path ||
+		value.pdf.size !== identity.size ||
+		value.pdf.mtime !== identity.mtime ||
+		!isRecord(value.pages)
+	) {
+		return null;
+	}
+	const pages: Record<string, TranslationDocument> = {};
+	for (const [pageNumber, page] of Object.entries(value.pages)) {
+		if (!isTranslationDocument(page)) {
+			return null;
+		}
+		pages[pageNumber] = page;
+	}
+	if (value.summary !== undefined && !isPaperSummary(value.summary)) {
+		return null;
+	}
+	return {
+		version: CACHE_SCHEMA_VERSION,
+		pdf: identity,
+		pages,
+		...(value.summary ? { summary: value.summary } : {}),
+	};
+}
+
 function isTranslationDocument(value: unknown): value is TranslationDocument {
 	return isRecord(value) && Array.isArray(value.blocks) &&
-		value.blocks.every(isTranslationBlock);
+		value.blocks.every(isTranslationBlock) &&
+		(value.issues === undefined ||
+			(Array.isArray(value.issues) && value.issues.every(isTranslationIssue)));
+}
+
+function isTranslationIssue(value: unknown): value is TranslationIssue {
+	return isRecord(value) &&
+		(value.anchorBlockId === undefined || typeof value.anchorBlockId === 'string') &&
+		typeof value.message === 'string' &&
+		(value.rawTranslation === undefined || typeof value.rawTranslation === 'string');
 }
 
 function isTranslationBlock(value: unknown): value is TranslationBlock {

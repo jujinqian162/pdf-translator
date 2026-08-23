@@ -1,3 +1,8 @@
+import {
+	ModelOutputError,
+	requestModel,
+	UserFacingError,
+} from './model-api';
 import { RuntimeConfig } from './runtime-config';
 import {
 	BlockKind,
@@ -6,6 +11,7 @@ import {
 	SourceSegment,
 	TranslationBlock,
 	TranslationDocument,
+	TranslationIssue,
 	TranslationSegment,
 } from './types';
 
@@ -21,16 +27,8 @@ export interface TranslationStreamOptions {
 	onBlock?: (block: TranslationBlock, index: number) => Promise<void> | void;
 }
 
-export const TRANSLATION_LANGUAGE = 'Simplified Chinese';
-
-const BLOCK_KINDS = new Set<BlockKind>([
-	'heading',
-	'paragraph',
-	'list-item',
-	'display-math',
-]);
-
-const SYSTEM_PROMPT = `You are a professional academic paper translator and mathematical typesetter. Translate only the requested current page into ${TRANSLATION_LANGUAGE}.
+function createSystemPrompt(targetLanguage: string): string {
+	return `You are a professional academic paper translator and mathematical typesetter. Translate only the requested current page into ${targetLanguage}.
 
 The user message contains document context, structured text extracted from the current PDF page, and a high-resolution image of that same page. The title, abstract, and previous-page text are context only: never include translations of them unless they also occur in a current-page segment.
 
@@ -43,6 +41,14 @@ Preserve variable names and mathematical meaning exactly. Use valid LaTeX inside
 The response uses JSON Lines so the interface can render each block immediately. Emit one complete JSON object for each visual block, in source order, followed by a newline. Do not wrap the objects in an array or outer object. Do not use Markdown fences or commentary. Each line must have this exact shape: {"sourceBlockIds":["p001-b001"],"kind":"paragraph","segments":[{"sourceSegmentIds":["p001-b001-s001"],"translation":"..."}]}.
 
 Every LaTeX backslash MUST be escaped as two backslashes in the raw JSON. For example, beta must appear in raw JSON as "$\\\\beta$", not "$\\beta$". Never use JSON control escapes such as \\b, \\f, \\t, or \\r as LaTeX backslashes. Translation strings may contain plain text and LaTeX delimiters only; do not use Markdown headings, bullets, code fences, HTML, ANSI escapes, or commentary.`;
+}
+
+const BLOCK_KINDS = new Set<BlockKind>([
+	'heading',
+	'paragraph',
+	'list-item',
+	'display-math',
+]);
 
 export async function translatePage(
 	config: RuntimeConfig,
@@ -52,7 +58,7 @@ export async function translatePage(
 	options: TranslationStreamOptions,
 ): Promise<TranslationDocument> {
 	if (page.blocks.length === 0) {
-		throw new Error(`No extractable text was found on page ${page.pageNumber}.`);
+		throw new Error(`第 ${page.pageNumber} 页没有可翻译的文本。`);
 	}
 
 	const endpoint = config.baseUrl.endsWith('/chat/completions')
@@ -63,7 +69,7 @@ export async function translatePage(
 		stream: true,
 		max_tokens: 16_384,
 		messages: [
-			{ role: 'system', content: SYSTEM_PROMPT },
+			{ role: 'system', content: createSystemPrompt(config.targetLanguage) },
 			{
 				role: 'user',
 				content: [
@@ -86,26 +92,27 @@ export async function translatePage(
 		],
 	};
 
-	const response = await options.requestWindow.fetch(endpoint, {
-		method: 'POST',
-		headers: {
-			Authorization: `Bearer ${config.apiKey}`,
-			'Content-Type': 'application/json',
+	const response = await requestModel(
+		options.requestWindow,
+		endpoint,
+		{
+			method: 'POST',
+			headers: {
+				Authorization: `Bearer ${config.apiKey}`,
+				'Content-Type': 'application/json',
+			},
+			body: JSON.stringify(requestBody),
+			signal: options.signal,
 		},
-		body: JSON.stringify(requestBody),
-		signal: options.signal,
-	});
-
-	if (!response.ok) {
-		throw new Error(
-			`Translation request for page ${page.pageNumber} failed with HTTP ${response.status}.`,
-		);
-	}
+		`第 ${page.pageNumber} 页翻译`,
+	);
 
 	const translatedBlocks = await readTranslationResponse(response, options.onBlock);
-	validateAndCompleteTranslation(page.blocks, translatedBlocks);
+	const issues = validateAndCompleteTranslation(page.blocks, translatedBlocks);
 	sortTranslationBlocks(page.blocks, translatedBlocks);
-	return { blocks: translatedBlocks };
+	return issues.length > 0
+		? { blocks: translatedBlocks, issues }
+		: { blocks: translatedBlocks };
 }
 
 function serializePage(page: ParsedPage): {
@@ -138,7 +145,7 @@ async function readTranslationResponse(
 		return readBufferedTranslation(await response.text(), onBlock);
 	}
 	if (!response.body) {
-		throw new Error('The translation response does not provide a readable stream.');
+		throw new UserFacingError('翻译响应没有可读取的内容。请重试。', 'retry');
 	}
 
 	const scanner = new JsonObjectScanner();
@@ -153,7 +160,7 @@ async function readTranslationResponse(
 	});
 	scanner.finish();
 	if (blocks.length === 0) {
-		throw new Error('The model returned no translation blocks.');
+		throw new ModelOutputError('translation');
 	}
 	return blocks;
 }
@@ -162,16 +169,14 @@ async function readBufferedTranslation(
 	text: string,
 	onBlock: TranslationStreamOptions['onBlock'],
 ): Promise<TranslationBlock[]> {
-	const responseBody = parseJson(text, 'The model returned invalid JSON.');
-	const assistant = readAssistantMessage(responseBody);
+	const responseBody = parseJson(text, new ModelOutputError('translation'));
+	const assistant = readAssistantMessage(responseBody, 'translation');
 	const scanner = new JsonObjectScanner();
 	const values = scanner.push(assistant.content);
 	scanner.finish();
 	const blocks = values.flatMap(readStreamedBlocks);
 	if (blocks.length === 0) {
-		throw new Error(
-			`The translation contains no valid blocks (finish: ${assistant.finishReason}).`,
-		);
+		throw new ModelOutputError('translation');
 	}
 	for (const [index, block] of blocks.entries()) {
 		await onBlock?.(block, index);
@@ -181,18 +186,20 @@ async function readBufferedTranslation(
 
 export async function readAssistantResponse(
 	response: Response,
+	operation: 'summary' | 'chat',
 	onDelta?: (content: string) => Promise<void> | void,
 ): Promise<string> {
 	const contentType = response.headers.get('content-type') ?? '';
 	if (!contentType.includes('text/event-stream')) {
 		const assistant = readAssistantMessage(
-			parseJson(await response.text(), 'The model returned invalid JSON.'),
+			parseJson(await response.text(), new ModelOutputError(operation)),
+			operation,
 		);
 		await onDelta?.(assistant.content);
 		return assistant.content;
 	}
 	if (!response.body) {
-		throw new Error('The model response does not provide a readable stream.');
+		throw new UserFacingError('模型响应没有可读取的内容。请重试。', 'retry');
 	}
 
 	let content = '';
@@ -201,7 +208,7 @@ export async function readAssistantResponse(
 		await onDelta?.(delta);
 	});
 	if (!content) {
-		throw new Error('The model returned no text content.');
+		throw new ModelOutputError(operation);
 	}
 	return content;
 }
@@ -260,12 +267,15 @@ async function processServerEvent(
 		return;
 	}
 
-	const payload = parseJson(data, 'The API returned an invalid stream event.');
+	const payload = parseJson(
+		data,
+		new UserFacingError('API 返回了无法解析的流式数据。请重试。', 'retry'),
+	);
 	if (isRecord(payload) && isRecord(payload.error)) {
 		const message = typeof payload.error.message === 'string'
 			? payload.error.message
 			: 'The API stream returned an error.';
-		throw new Error(message);
+		throw new UserFacingError(message, 'retry');
 	}
 	if (!isRecord(payload) || !Array.isArray(payload.choices)) {
 		return;
@@ -324,7 +334,7 @@ class JsonObjectScanner {
 
 	finish(): void {
 		if (this.depth !== 0 || this.inString) {
-			throw new Error('The streamed translation ended inside a JSON block.');
+			throw new ModelOutputError('translation');
 		}
 	}
 }
@@ -334,16 +344,19 @@ interface AssistantMessage {
 	finishReason: string;
 }
 
-function readAssistantMessage(value: unknown): AssistantMessage {
+function readAssistantMessage(
+	value: unknown,
+	operation: 'translation' | 'summary' | 'chat',
+): AssistantMessage {
 	if (!isRecord(value) || !Array.isArray(value.choices)) {
-		throw new Error('The API response does not contain choices.');
+		throw new ModelOutputError(operation);
 	}
 	const firstChoice: unknown = value.choices[0];
 	if (!isRecord(firstChoice) || !isRecord(firstChoice.message)) {
-		throw new Error('The API response does not contain a message.');
+		throw new ModelOutputError(operation);
 	}
 	if (typeof firstChoice.message.content !== 'string') {
-		throw new Error('The API response does not contain text content.');
+		throw new ModelOutputError(operation);
 	}
 	const finishReason = typeof firstChoice.finish_reason === 'string'
 		? firstChoice.finish_reason
@@ -367,7 +380,7 @@ function readTranslationBlock(value: unknown): TranslationBlock {
 		!isBlockKind(value.kind) ||
 		!Array.isArray(value.segments)
 	) {
-		throw new Error('A translated block has an invalid shape.');
+		throw new ModelOutputError('translation');
 	}
 	return {
 		sourceBlockIds: value.sourceBlockIds,
@@ -383,7 +396,7 @@ function readTranslationSegment(value: unknown): TranslationSegment {
 		value.sourceSegmentIds.length === 0 ||
 		typeof value.translation !== 'string'
 	) {
-		throw new Error('A translated segment has an invalid shape.');
+		throw new ModelOutputError('translation');
 	}
 	return {
 		sourceSegmentIds: value.sourceSegmentIds,
@@ -394,7 +407,7 @@ function readTranslationSegment(value: unknown): TranslationSegment {
 function validateAndCompleteTranslation(
 	sourceBlocks: SourceBlock[],
 	translatedBlocks: TranslationBlock[],
-): void {
+): TranslationIssue[] {
 	const expectedBlocks = new Map(sourceBlocks.map((block) => [block.id, block]));
 	const expectedSegments = new Map(
 		sourceBlocks.flatMap((block) =>
@@ -403,39 +416,116 @@ function validateAndCompleteTranslation(
 	);
 	const receivedBlocks = new Set<string>();
 	const receivedSegments = new Set<string>();
+	const issues: TranslationIssue[] = [];
+	const issueKeys = new Set<string>();
+	const sanitizedBlocks: TranslationBlock[] = [];
+
+	const addIssue = (
+		anchorBlockId: string | undefined,
+		message: string,
+		rawTranslation?: string,
+	): void => {
+		const key = `${anchorBlockId ?? ''}\u0000${message}\u0000${rawTranslation ?? ''}`;
+		if (issueKeys.has(key)) {
+			return;
+		}
+		issueKeys.add(key);
+		issues.push({
+			...(anchorBlockId ? { anchorBlockId } : {}),
+			message,
+			...(rawTranslation ? { rawTranslation } : {}),
+		});
+	};
 
 	for (const block of translatedBlocks) {
-		const coveredBlocks = new Set(block.sourceBlockIds);
+		const validBlockIds: string[] = [];
+		const fallbackAnchor = findIssueAnchor(
+			block.sourceBlockIds,
+			expectedBlocks,
+		);
 		for (const blockId of block.sourceBlockIds) {
+			const anchor = findIssueAnchor([blockId], expectedBlocks) ?? fallbackAnchor;
 			if (!expectedBlocks.has(blockId)) {
-				throw new Error(`The model returned an unknown block id: ${blockId}.`);
+				addIssue(
+					anchor,
+					`模型返回了无法识别的段落 ID：${blockId}。`,
+				);
+				continue;
 			}
 			if (receivedBlocks.has(blockId)) {
-				throw new Error(`The model duplicated block id: ${blockId}.`);
+				addIssue(anchor, `模型重复返回了段落 ${blockId}。`);
+				continue;
 			}
 			receivedBlocks.add(blockId);
+			validBlockIds.push(blockId);
 		}
 
+		const coveredBlocks = new Set(validBlockIds);
+		const validSegments: TranslationSegment[] = [];
 		for (const segment of block.segments) {
+			const validSegmentIds: string[] = [];
 			for (const segmentId of segment.sourceSegmentIds) {
 				const sourceSegment = expectedSegments.get(segmentId);
-				if (!sourceSegment || !coveredBlocks.has(sourceSegment.blockId)) {
-					throw new Error(`The model misplaced or invented segment id: ${segmentId}.`);
+				const anchor = sourceSegment?.blockId ??
+					findIssueAnchor([segmentId], expectedBlocks) ?? fallbackAnchor;
+				if (!sourceSegment) {
+					addIssue(
+						anchor,
+						`模型返回了无法识别的句子 ID：${segmentId}。`,
+					);
+					continue;
+				}
+				if (!coveredBlocks.has(sourceSegment.blockId)) {
+					addIssue(
+						anchor,
+						`模型将句子 ${segmentId} 放在了错误的段落中。`,
+					);
+					continue;
 				}
 				if (receivedSegments.has(segmentId)) {
-					throw new Error(`The model duplicated segment id: ${segmentId}.`);
+					addIssue(anchor, `模型重复返回了句子 ${segmentId}。`);
+					continue;
 				}
 				receivedSegments.add(segmentId);
+				validSegmentIds.push(segmentId);
 			}
+
+			if (validSegmentIds.length === 0) {
+				if (segment.translation) {
+					addIssue(
+						fallbackAnchor,
+						'这段模型输出无法可靠对应到原文。',
+						segment.translation,
+					);
+				}
+				continue;
+			}
+			const translation = segment.translation || getSourceSegmentText(
+				validSegmentIds,
+				expectedSegments,
+			);
 			if (!segment.translation) {
-				segment.translation = getSourceSegmentText(
-					segment.sourceSegmentIds,
-					expectedSegments,
+				addIssue(
+					expectedSegments.get(validSegmentIds[0] ?? '')?.blockId,
+					'模型返回了空译文，此处暂时显示原文。',
 				);
 			}
+			validSegments.push({
+				sourceSegmentIds: validSegmentIds,
+				translation,
+			});
+		}
+
+		if (validBlockIds.length > 0) {
+			sanitizedBlocks.push({
+				sourceBlockIds: validBlockIds,
+				kind: block.kind,
+				segments: validSegments,
+			});
 		}
 	}
 
+	translatedBlocks.splice(0, translatedBlocks.length, ...sanitizedBlocks);
 	for (const sourceBlock of sourceBlocks) {
 		let outputBlock = translatedBlocks.find((block) =>
 			block.sourceBlockIds.includes(sourceBlock.id),
@@ -448,6 +538,7 @@ function validateAndCompleteTranslation(
 			};
 			translatedBlocks.push(outputBlock);
 		}
+		let missingTranslation = false;
 		for (const segment of sourceBlock.segments) {
 			if (!receivedSegments.has(segment.id)) {
 				outputBlock.segments.push({
@@ -455,9 +546,33 @@ function validateAndCompleteTranslation(
 					translation: segment.text,
 				});
 				receivedSegments.add(segment.id);
+				missingTranslation = true;
 			}
 		}
+		if (missingTranslation) {
+			addIssue(
+				sourceBlock.id,
+				'该段有内容未获得可靠译文，缺失位置暂时显示原文。',
+			);
+		}
 	}
+	return issues;
+}
+
+function findIssueAnchor(
+	ids: string[],
+	expectedBlocks: Map<string, SourceBlock>,
+): string | undefined {
+	for (const id of ids) {
+		if (expectedBlocks.has(id)) {
+			return id;
+		}
+		const match = /^(p\d+-b\d+)/u.exec(id);
+		if (match?.[1] && expectedBlocks.has(match[1])) {
+			return match[1];
+		}
+	}
+	return undefined;
 }
 
 function sortTranslationBlocks(
@@ -570,7 +685,7 @@ function parseStreamedJson(value: string): unknown {
 		try {
 			return JSON.parse(escapeInvalidJsonStringContent(value)) as unknown;
 		} catch {
-			throw new Error('A streamed translation block is invalid JSON.');
+			throw new ModelOutputError('translation');
 		}
 	}
 }
@@ -623,11 +738,11 @@ function escapeInvalidJsonStringContent(value: string): string {
 	return result;
 }
 
-function parseJson(value: string, errorMessage: string): unknown {
+function parseJson(value: string, error: Error | string): unknown {
 	try {
 		return JSON.parse(value) as unknown;
 	} catch {
-		throw new Error(errorMessage);
+		throw typeof error === 'string' ? new Error(error) : error;
 	}
 }
 
